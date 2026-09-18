@@ -105,6 +105,15 @@ fn event_loop<B: ratatui::backend::Backend>(
 /// Returns false when the user asked to quit.
 fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     app.status = None;
+
+    if app.pending.is_some() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => app.confirm_kill(),
+            _ => app.dismiss_kill(),
+        }
+        return true;
+    }
+
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return false,
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
@@ -128,6 +137,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Home => app.select_edge(false),
         KeyCode::End => app.select_edge(true),
         KeyCode::Enter => app.open_selected(),
+        KeyCode::Char('x') | KeyCode::Delete => app.request_kill(false),
+        KeyCode::Char('X') => app.request_kill(true),
         _ => {}
     }
     true

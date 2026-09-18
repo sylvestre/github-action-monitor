@@ -9,7 +9,7 @@ waiting.
 The [GitHub CLI](https://cli.github.com/) (`gh`) must be installed and
 authenticated (`gh auth login`); the app calls `gh api` so it reuses that token.
 Self-hosted runner stats are shown only when the token has admin rights on the
-repository.
+repository, and cancelling runs needs write access to it.
 
 ## Usage
 
@@ -28,6 +28,11 @@ cargo run --release -- --once                        # plain text summary, no TU
 | `Tab`, `1`..`3` | switch pane |
 | `j` / `k`, arrows, `PgUp` / `PgDn` | move the selection |
 | `Enter` | open the selected run in a browser |
+| `x` | cancel the selected run (the whole workflow queue in the Workflows pane) |
+| `X` | force-cancel, for runs GitHub refuses to cancel (the ones stuck in `queued` forever) |
+| `y` / `n` | confirm or dismiss a pending cancellation |
+
+Nothing is ever cancelled without a confirmation prompt.
 
 ## Panes
 

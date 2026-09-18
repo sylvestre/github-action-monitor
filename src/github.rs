@@ -12,6 +12,7 @@ const PAGE_SIZE: u32 = 100;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Run {
+    pub id: u64,
     pub name: Option<String>,
     pub display_title: Option<String>,
     pub head_branch: Option<String>,
@@ -81,8 +82,19 @@ pub struct Snapshot {
 }
 
 fn gh_api(path: &str) -> Result<Vec<u8>> {
+    gh_api_method("GET", path)
+}
+
+fn gh_api_method(method: &str, path: &str) -> Result<Vec<u8>> {
     let output = Command::new("gh")
-        .args(["api", "-H", "Accept: application/vnd.github+json", path])
+        .args([
+            "api",
+            "-X",
+            method,
+            "-H",
+            "Accept: application/vnd.github+json",
+            path,
+        ])
         .output()
         .context("failed to run `gh` - is the GitHub CLI installed and in PATH?")?;
 
@@ -135,4 +147,15 @@ pub fn snapshot(repo: &str) -> Result<Snapshot> {
         in_progress,
         runners: fetch_runners(repo),
     })
+}
+
+/// Cancels a run. `force` uses the force-cancel endpoint, which also gets rid of
+/// runs GitHub refuses to cancel normally (the ones stuck in `queued` forever).
+pub fn cancel_run(repo: &str, id: u64, force: bool) -> Result<()> {
+    let endpoint = if force { "force-cancel" } else { "cancel" };
+    gh_api_method(
+        "POST",
+        &format!("repos/{repo}/actions/runs/{id}/{endpoint}"),
+    )?;
+    Ok(())
 }

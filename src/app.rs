@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::github::{Run, Snapshot, snapshot};
+use crate::github::{Run, Snapshot, cancel_run, snapshot};
 
 /// Number of samples kept for the queue-size sparkline.
 const HISTORY_LEN: usize = 120;
@@ -49,6 +49,23 @@ pub struct WorkflowStat {
     pub oldest: TimeDelta,
 }
 
+/// A cancellation waiting for the user to confirm it.
+pub struct Pending {
+    pub runs: Vec<u64>,
+    pub label: String,
+    pub force: bool,
+}
+
+impl Pending {
+    pub fn question(&self) -> String {
+        let verb = if self.force { "force-cancel" } else { "cancel" };
+        match self.runs.len() {
+            1 => format!("{verb} {}?", self.label),
+            count => format!("{verb} {count} runs of {}?", self.label),
+        }
+    }
+}
+
 pub struct App {
     pub repo: String,
     pub interval: Duration,
@@ -60,9 +77,12 @@ pub struct App {
     pub selected: usize,
     pub history: VecDeque<u64>,
     pub status: Option<String>,
+    pub pending: Option<Pending>,
     last_refresh: Instant,
     results: Receiver<Result<Snapshot, String>>,
     requests: Sender<String>,
+    kills: Receiver<Result<String, String>>,
+    kills_done: Sender<Result<String, String>>,
 }
 
 impl App {
@@ -79,6 +99,8 @@ impl App {
             }
         });
 
+        let (kills_done, kills) = channel::<Result<String, String>>();
+
         let mut app = Self {
             repo,
             interval,
@@ -90,9 +112,12 @@ impl App {
             selected: 0,
             history: VecDeque::with_capacity(HISTORY_LEN),
             status: None,
+            pending: None,
             last_refresh: Instant::now(),
             results,
             requests,
+            kills,
+            kills_done,
         };
         app.refresh();
         app
@@ -126,6 +151,16 @@ impl App {
                 Err(message) => self.error = Some(message),
             }
             self.clamp_selection();
+        }
+
+        while let Ok(result) = self.kills.try_recv() {
+            match result {
+                Ok(message) => {
+                    self.status = Some(message);
+                    self.refresh();
+                }
+                Err(message) => self.status = Some(format!("cancel failed: {message}")),
+            }
         }
 
         if !self.paused && !self.loading && self.last_refresh.elapsed() >= self.interval {
@@ -209,17 +244,89 @@ impl App {
 
     /// URL of the currently highlighted row, if it points at a run.
     pub fn selected_url(&self) -> Option<String> {
-        match self.pane {
-            Pane::Workflows => None,
-            Pane::Queued => self
-                .queued_by_age()
-                .get(self.selected)
-                .map(|run| run.html_url.clone()),
-            Pane::Running => self
-                .running_by_age()
-                .get(self.selected)
-                .map(|run| run.html_url.clone()),
+        self.selected_run().map(|run| run.html_url.clone())
+    }
+
+    /// Asks for confirmation before cancelling what is currently highlighted:
+    /// one run in the run panes, every sampled queued run of a workflow otherwise.
+    pub fn request_kill(&mut self, force: bool) {
+        self.pending = match self.pane {
+            Pane::Workflows => self.workflow_stats().get(self.selected).map(|stat| {
+                let name = stat.name.clone();
+                Pending {
+                    runs: self
+                        .snapshot
+                        .as_ref()
+                        .map(|snapshot| {
+                            snapshot
+                                .queued
+                                .iter()
+                                .filter(|run| run.workflow() == name)
+                                .map(|run| run.id)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    label: name,
+                    force,
+                }
+            }),
+            Pane::Queued | Pane::Running => self.selected_run().map(|run| Pending {
+                runs: vec![run.id],
+                label: format!("{} on {}", run.workflow(), run.branch()),
+                force,
+            }),
+        };
+
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|kill| kill.runs.is_empty())
+        {
+            self.pending = None;
+            self.status = Some("no queued run to cancel here".into());
         }
+    }
+
+    pub fn dismiss_kill(&mut self) {
+        self.pending = None;
+        self.status = Some("cancelled - nothing was killed".into());
+    }
+
+    pub fn confirm_kill(&mut self) {
+        let Some(kill) = self.pending.take() else {
+            return;
+        };
+        let (repo, done) = (self.repo.clone(), self.kills_done.clone());
+        self.status = Some(format!("cancelling {} run(s)...", kill.runs.len()));
+
+        thread::spawn(move || {
+            let total = kill.runs.len();
+            let mut failures = Vec::new();
+            for id in kill.runs {
+                if let Err(error) = cancel_run(&repo, id, kill.force) {
+                    failures.push(format!("{id}: {error:#}"));
+                }
+            }
+            let message = if failures.is_empty() {
+                Ok(format!("cancelled {total} run(s) of {}", kill.label))
+            } else {
+                Err(format!(
+                    "{}/{total} failed - {}",
+                    failures.len(),
+                    failures.join("; ")
+                ))
+            };
+            let _ = done.send(message);
+        });
+    }
+
+    fn selected_run(&self) -> Option<&Run> {
+        let runs = match self.pane {
+            Pane::Workflows => return None,
+            Pane::Queued => self.queued_by_age(),
+            Pane::Running => self.running_by_age(),
+        };
+        runs.get(self.selected).copied()
     }
 
     pub fn open_selected(&mut self) {
@@ -290,7 +397,7 @@ pub fn age_of(created_at: DateTime<Utc>) -> TimeDelta {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pane, format_age, workflow_stats};
+    use super::{Pane, Pending, format_age, workflow_stats};
     use crate::github::Run;
     use chrono::{DateTime, TimeDelta, Utc};
 
@@ -298,6 +405,7 @@ mod tests {
         let created_at: DateTime<Utc> =
             DateTime::from_timestamp(1_700_000_000, 0).unwrap() - TimeDelta::minutes(minutes_ago);
         Run {
+            id: 1,
             name: Some(workflow.to_owned()),
             display_title: None,
             head_branch: None,
@@ -344,6 +452,23 @@ mod tests {
         let stats = workflow_stats(&[anonymous], &[], now());
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].name, "(unnamed workflow)");
+    }
+
+    #[test]
+    fn the_confirmation_says_what_is_about_to_die() {
+        let one = Pending {
+            runs: vec![42],
+            label: "Fuzzing on topic-branch".into(),
+            force: false,
+        };
+        assert_eq!(one.question(), "cancel Fuzzing on topic-branch?");
+
+        let many = Pending {
+            runs: vec![1, 2, 3],
+            label: "Benchmarks".into(),
+            force: true,
+        };
+        assert_eq!(many.question(), "force-cancel 3 runs of Benchmarks?");
     }
 
     #[test]

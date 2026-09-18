@@ -1,10 +1,12 @@
 //! Rendering of the dashboard.
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, TableState, Tabs};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
+};
 
 use crate::app::{App, Pane, age_of, format_age};
 
@@ -25,6 +27,53 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_history(frame, app, chunks[1]);
     draw_main(frame, app, chunks[2]);
     draw_footer(frame, app, chunks[3]);
+
+    if app.pending.is_some() {
+        draw_confirmation(frame, app, frame.area());
+    }
+}
+
+/// Modal shown before anything is cancelled - nothing is killed without a `y`.
+fn draw_confirmation(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(pending) = &app.pending else {
+        return;
+    };
+
+    let horizontal = Layout::horizontal([Constraint::Max(70)]).flex(Flex::Center);
+    let vertical = Layout::vertical([Constraint::Length(6)]).flex(Flex::Center);
+    let [area] = horizontal.areas(area);
+    let [area] = vertical.areas(area);
+
+    let color = if pending.force {
+        Color::Red
+    } else {
+        Color::Yellow
+    };
+    let text = vec![
+        Line::from(Span::styled(
+            pending.question(),
+            Style::default().fg(color).bold(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "y / enter confirm     n / esc keep it",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .alignment(Alignment::Center)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(color))
+                    .title(" confirm "),
+            ),
+        area,
+    );
 }
 
 fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
@@ -246,7 +295,7 @@ fn bordered(title: &str) -> Block<'static> {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hint = app.status.clone().unwrap_or_else(|| {
         format!(
-            "q quit  r refresh  p {}  tab/1-3 pane  j/k move  enter open  next refresh in {}s",
+            "q quit  r refresh  p {}  tab/1-3 pane  j/k move  enter open  x kill  X force-kill  next refresh in {}s",
             if app.paused { "resume" } else { "pause" },
             app.next_refresh_in().as_secs()
         )

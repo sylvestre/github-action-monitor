@@ -4,6 +4,8 @@ A terminal dashboard for the GitHub Actions queue of a repository - or of a whol
 organisation: how many runs are queued, which workflows they belong to, and how
 long the oldest one has been waiting.
 
+![The dashboard watching the uutils/coreutils queue](docs/screenshot.png)
+
 ## Requirements
 
 The [GitHub CLI](https://cli.github.com/) (`gh`) must be installed and

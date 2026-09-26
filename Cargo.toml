@@ -2,8 +2,13 @@
 name = "github-action-monitor"
 version = "0.1.0"
 edition = "2024"
-description = "Terminal dashboard for the GitHub Actions queue of a repository"
+description = "Terminal dashboard for the GitHub Actions queue of a repository or an organisation"
 license = "MIT"
+authors = ["Sylvestre Ledru <sylvestre@debian.org>"]
+repository = "https://github.com/sylvestre/github-action-monitor"
+readme = "README.md"
+keywords = ["github", "actions", "ci", "tui", "dashboard"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0"

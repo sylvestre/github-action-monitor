@@ -29,10 +29,10 @@ cargo run --release -- --once                        # plain text summary, no TU
 | `r` | refresh now |
 | `p` | pause / resume auto-refresh |
 | `Tab`, `1`..`3` | switch pane |
-| `j` / `k`, arrows, `PgUp` / `PgDn` | move the selection |
+| arrows, `PgUp` / `PgDn`, `Home` / `End` | move the selection |
 | `Enter` | open the selected run in a browser |
-| `x` | cancel the selected run (the whole workflow queue in the Workflows pane) |
-| `X` | force-cancel, for runs GitHub refuses to cancel (the ones stuck in `queued` forever) |
+| `k` | cancel the selected run (the whole workflow queue in the Workflows pane) |
+| `K` | force-cancel, for runs GitHub refuses to cancel (the ones stuck in `queued` forever) |
 | `y` / `n` | confirm or dismiss a pending cancellation |
 
 Nothing is ever cancelled without a confirmation prompt.
@@ -63,3 +63,7 @@ Counts come from the API `total_count`, so they are exact. The per-run lists are
 sampled (up to 400 queued runs for a single repository, 100 per repository in
 organisation mode) to keep the refresh cheap; the pane title says so when the list
 is truncated.
+
+## License
+
+MIT - see [LICENSE](LICENSE). Copyright (c) 2026 Sylvestre Ledru.

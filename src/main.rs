@@ -145,15 +145,15 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('1') => app.select_pane(Pane::Workflows),
         KeyCode::Char('2') => app.select_pane(Pane::Queued),
         KeyCode::Char('3') => app.select_pane(Pane::Running),
-        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
+        KeyCode::Down => app.move_selection(1),
+        KeyCode::Up => app.move_selection(-1),
         KeyCode::PageDown => app.move_selection(10),
         KeyCode::PageUp => app.move_selection(-10),
         KeyCode::Home => app.select_edge(false),
         KeyCode::End => app.select_edge(true),
         KeyCode::Enter => app.open_selected(),
-        KeyCode::Char('x') | KeyCode::Delete => app.request_kill(false),
-        KeyCode::Char('X') => app.request_kill(true),
+        KeyCode::Char('k') | KeyCode::Delete => app.request_kill(false),
+        KeyCode::Char('K') => app.request_kill(true),
         _ => {}
     }
     true

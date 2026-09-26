@@ -326,7 +326,7 @@ fn bordered(title: &str) -> Block<'static> {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hint = app.status.clone().unwrap_or_else(|| {
         format!(
-            "q quit  r refresh  p {}  tab/1-3 pane  j/k move  enter open  x kill  X force-kill  next refresh in {}s",
+            "q quit  r refresh  p {}  tab/1-3 pane  arrows move  enter open  k kill  K force-kill  next refresh in {}s",
             if app.paused { "resume" } else { "pause" },
             app.next_refresh_in().as_secs()
         )

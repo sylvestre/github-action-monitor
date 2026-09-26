@@ -78,11 +78,17 @@ fn draw_confirmation(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![
-        Span::styled(app.repo.clone(), Style::default().fg(Color::Cyan).bold()),
+        Span::styled(
+            app.target.to_string(),
+            Style::default().fg(Color::Cyan).bold(),
+        ),
         Span::raw("  "),
     ];
 
     if let Some(snapshot) = &app.snapshot {
+        if app.target.is_owner() {
+            spans.push(Span::raw(format!("{} repos   ", snapshot.repos)));
+        }
         spans.push(Span::styled(
             format!("queued {}", snapshot.queued_total),
             Style::default().fg(Color::Yellow).bold(),
@@ -119,6 +125,18 @@ fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let mut lines = vec![Line::from(spans)];
+    if let Some(snapshot) = &app.snapshot
+        && !snapshot.failures.is_empty()
+    {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} repo(s) unreadable: {}",
+                snapshot.failures.len(),
+                snapshot.failures.join("; ")
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
     if let Some(error) = &app.error {
         lines.push(Line::from(Span::styled(
             error.clone(),
@@ -193,7 +211,8 @@ fn draw_workflows(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or(1)
         .max(1);
     // Width left for the bar once the fixed columns and the borders are taken out.
-    let bar_width = usize::from(area.width.saturating_sub(40 + 8 + 8 + 10 + 4));
+    let name_width = if app.target.is_owner() { 52 } else { 40 };
+    let bar_width = usize::from(area.width.saturating_sub(name_width + 8 + 8 + 10 + 4));
 
     let rows: Vec<Row> = stats
         .iter()
@@ -212,7 +231,7 @@ fn draw_workflows(frame: &mut Frame, app: &App, area: Rect) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(40),
+            Constraint::Length(name_width),
             Constraint::Length(8),
             Constraint::Length(8),
             Constraint::Length(10),
@@ -232,17 +251,26 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         app.running_by_age()
     };
+    let with_repo = app.target.is_owner();
     let rows: Vec<Row> = runs
         .iter()
         .map(|run| {
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(format_age(age_of(run.created_at)))
                     .style(Style::default().fg(Color::Yellow)),
+            ];
+            if with_repo {
+                cells.push(
+                    Cell::from(run.short_repo().to_owned()).style(Style::default().fg(Color::Cyan)),
+                );
+            }
+            cells.extend([
                 Cell::from(run.workflow().to_owned()),
                 Cell::from(run.branch().to_owned()).style(Style::default().fg(Color::Magenta)),
                 Cell::from(run.event().to_owned()).style(Style::default().fg(Color::DarkGray)),
                 Cell::from(run.title().to_owned()),
-            ])
+            ]);
+            Row::new(cells)
         })
         .collect();
 
@@ -256,21 +284,24 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
         format!(" {} runs, oldest first ", runs.len())
     };
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(10),
-            Constraint::Length(24),
-            Constraint::Length(22),
-            Constraint::Length(14),
-            Constraint::Min(20),
-        ],
-    )
-    .header(header_row(&[
-        "waiting", "workflow", "branch", "event", "title",
-    ]))
-    .block(bordered(&title))
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    let mut widths = vec![Constraint::Length(10)];
+    let mut labels = vec!["waiting"];
+    if with_repo {
+        widths.push(Constraint::Length(18));
+        labels.push("repo");
+    }
+    widths.extend([
+        Constraint::Length(24),
+        Constraint::Length(22),
+        Constraint::Length(14),
+        Constraint::Min(20),
+    ]);
+    labels.extend(["workflow", "branch", "event", "title"]);
+
+    let table = Table::new(rows, widths)
+        .header(header_row(&labels))
+        .block(bordered(&title))
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
     frame.render_stateful_widget(table, area, &mut table_state(app));
 }

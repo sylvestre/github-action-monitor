@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::github::{Run, Snapshot, cancel_run, snapshot};
+use crate::github::{Run, Snapshot, Target, cancel_run, snapshot};
 
 /// Number of samples kept for the queue-size sparkline.
 const HISTORY_LEN: usize = 120;
@@ -51,7 +51,9 @@ pub struct WorkflowStat {
 
 /// A cancellation waiting for the user to confirm it.
 pub struct Pending {
-    pub runs: Vec<u64>,
+    /// The runs to kill, as `(repository, run id)` - a single confirmation may
+    /// span several repositories when a whole owner is watched.
+    pub runs: Vec<(String, u64)>,
     pub label: String,
     pub force: bool,
 }
@@ -67,7 +69,7 @@ impl Pending {
 }
 
 pub struct App {
-    pub repo: String,
+    pub target: Target,
     pub interval: Duration,
     pub snapshot: Option<Snapshot>,
     pub error: Option<String>,
@@ -80,19 +82,19 @@ pub struct App {
     pub pending: Option<Pending>,
     last_refresh: Instant,
     results: Receiver<Result<Snapshot, String>>,
-    requests: Sender<String>,
+    requests: Sender<Target>,
     kills: Receiver<Result<String, String>>,
     kills_done: Sender<Result<String, String>>,
 }
 
 impl App {
-    pub fn new(repo: String, interval: Duration) -> Self {
-        let (requests, jobs) = channel::<String>();
+    pub fn new(target: Target, interval: Duration) -> Self {
+        let (requests, jobs) = channel::<Target>();
         let (answers, results) = channel::<Result<Snapshot, String>>();
 
         thread::spawn(move || {
-            while let Ok(repo) = jobs.recv() {
-                let result = snapshot(&repo).map_err(|error| format!("{error:#}"));
+            while let Ok(target) = jobs.recv() {
+                let result = snapshot(&target).map_err(|error| format!("{error:#}"));
                 if answers.send(result).is_err() {
                     break;
                 }
@@ -102,7 +104,7 @@ impl App {
         let (kills_done, kills) = channel::<Result<String, String>>();
 
         let mut app = Self {
-            repo,
+            target,
             interval,
             snapshot: None,
             error: None,
@@ -129,7 +131,7 @@ impl App {
         }
         self.loading = true;
         self.last_refresh = Instant::now();
-        if self.requests.send(self.repo.clone()).is_err() {
+        if self.requests.send(self.target.clone()).is_err() {
             self.loading = false;
             self.error = Some("the refresh worker died".into());
         }
@@ -174,7 +176,12 @@ impl App {
 
     pub fn workflow_stats(&self) -> Vec<WorkflowStat> {
         self.snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
-            workflow_stats(&snapshot.queued, &snapshot.in_progress, Utc::now())
+            workflow_stats(
+                &snapshot.queued,
+                &snapshot.in_progress,
+                Utc::now(),
+                self.target.is_owner(),
+            )
         })
     }
 
@@ -251,27 +258,30 @@ impl App {
     /// one run in the run panes, every sampled queued run of a workflow otherwise.
     pub fn request_kill(&mut self, force: bool) {
         self.pending = match self.pane {
-            Pane::Workflows => self.workflow_stats().get(self.selected).map(|stat| {
-                let name = stat.name.clone();
-                Pending {
-                    runs: self
-                        .snapshot
-                        .as_ref()
-                        .map(|snapshot| {
-                            snapshot
-                                .queued
-                                .iter()
-                                .filter(|run| run.workflow() == name)
-                                .map(|run| run.id)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    label: name,
-                    force,
-                }
-            }),
+            Pane::Workflows => {
+                let with_repo = self.target.is_owner();
+                self.workflow_stats().get(self.selected).map(|stat| {
+                    let name = stat.name.clone();
+                    Pending {
+                        runs: self
+                            .snapshot
+                            .as_ref()
+                            .map(|snapshot| {
+                                snapshot
+                                    .queued
+                                    .iter()
+                                    .filter(|run| run.group_key(with_repo) == name)
+                                    .map(|run| (run.repo.clone(), run.id))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        label: name,
+                        force,
+                    }
+                })
+            }
             Pane::Queued | Pane::Running => self.selected_run().map(|run| Pending {
-                runs: vec![run.id],
+                runs: vec![(run.repo.clone(), run.id)],
                 label: format!("{} on {}", run.workflow(), run.branch()),
                 force,
             }),
@@ -296,15 +306,15 @@ impl App {
         let Some(kill) = self.pending.take() else {
             return;
         };
-        let (repo, done) = (self.repo.clone(), self.kills_done.clone());
+        let done = self.kills_done.clone();
         self.status = Some(format!("cancelling {} run(s)...", kill.runs.len()));
 
         thread::spawn(move || {
             let total = kill.runs.len();
             let mut failures = Vec::new();
-            for id in kill.runs {
+            for (repo, id) in kill.runs {
                 if let Err(error) = cancel_run(&repo, id, kill.force) {
-                    failures.push(format!("{id}: {error:#}"));
+                    failures.push(format!("{repo}#{id}: {error:#}"));
                 }
             }
             let message = if failures.is_empty() {
@@ -342,13 +352,19 @@ impl App {
 }
 
 /// Groups runs per workflow, busiest first.
-pub fn workflow_stats(queued: &[Run], running: &[Run], now: DateTime<Utc>) -> Vec<WorkflowStat> {
+pub fn workflow_stats(
+    queued: &[Run],
+    running: &[Run],
+    now: DateTime<Utc>,
+    with_repo: bool,
+) -> Vec<WorkflowStat> {
     let mut stats: Vec<WorkflowStat> = Vec::new();
 
     for (runs, is_queued) in [(queued, true), (running, false)] {
         for run in runs {
             let age = run.waiting_for(now);
-            if let Some(stat) = stats.iter_mut().find(|stat| stat.name == run.workflow()) {
+            let key = run.group_key(with_repo);
+            if let Some(stat) = stats.iter_mut().find(|stat| stat.name == key) {
                 if is_queued {
                     stat.queued += 1;
                 } else {
@@ -357,7 +373,7 @@ pub fn workflow_stats(queued: &[Run], running: &[Run], now: DateTime<Utc>) -> Ve
                 stat.oldest = stat.oldest.max(age);
             } else {
                 stats.push(WorkflowStat {
-                    name: run.workflow().to_owned(),
+                    name: key,
                     queued: usize::from(is_queued),
                     running: usize::from(!is_queued),
                     oldest: age,
@@ -412,6 +428,7 @@ mod tests {
             event: None,
             html_url: String::new(),
             created_at,
+            repo: "uutils/coreutils".to_owned(),
         }
     }
 
@@ -434,7 +451,7 @@ mod tests {
         let queued = vec![run("CICD", 30), run("CICD", 90), run("Fuzzing", 5)];
         let running = vec![run("CICD", 10), run("Docs", 200)];
 
-        let stats = workflow_stats(&queued, &running, now());
+        let stats = workflow_stats(&queued, &running, now(), false);
         let names: Vec<&str> = stats.iter().map(|stat| stat.name.as_str()).collect();
         assert_eq!(names, ["CICD", "Docs", "Fuzzing"]);
 
@@ -446,10 +463,23 @@ mod tests {
     }
 
     #[test]
+    fn watching_an_owner_groups_per_repository() {
+        let mut other = run("CICD", 20);
+        other.repo = "uutils/findutils".into();
+        let queued = vec![run("CICD", 30), other];
+
+        let stats = workflow_stats(&queued, &[], now(), true);
+        let names: Vec<&str> = stats.iter().map(|stat| stat.name.as_str()).collect();
+        assert_eq!(names, ["coreutils / CICD", "findutils / CICD"]);
+        assert_eq!(stats[0].queued, 1);
+        assert_eq!(stats[1].queued, 1);
+    }
+
+    #[test]
     fn a_run_without_a_workflow_name_still_gets_a_row() {
         let mut anonymous = run("x", 1);
         anonymous.name = None;
-        let stats = workflow_stats(&[anonymous], &[], now());
+        let stats = workflow_stats(&[anonymous], &[], now(), false);
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].name, "(unnamed workflow)");
     }
@@ -457,14 +487,18 @@ mod tests {
     #[test]
     fn the_confirmation_says_what_is_about_to_die() {
         let one = Pending {
-            runs: vec![42],
+            runs: vec![("uutils/coreutils".into(), 42)],
             label: "Fuzzing on topic-branch".into(),
             force: false,
         };
         assert_eq!(one.question(), "cancel Fuzzing on topic-branch?");
 
         let many = Pending {
-            runs: vec![1, 2, 3],
+            runs: vec![
+                ("uutils/coreutils".into(), 1),
+                ("uutils/findutils".into(), 2),
+                ("uutils/diffutils".into(), 3),
+            ],
             label: "Benchmarks".into(),
             force: true,
         };

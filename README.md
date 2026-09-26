@@ -1,15 +1,15 @@
 # github-action-monitor
 
-A terminal dashboard for the GitHub Actions queue of a repository: how many runs
-are queued, which workflows they belong to, and how long the oldest one has been
-waiting.
+A terminal dashboard for the GitHub Actions queue of a repository - or of a whole
+organisation: how many runs are queued, which workflows they belong to, and how
+long the oldest one has been waiting.
 
 ## Requirements
 
 The [GitHub CLI](https://cli.github.com/) (`gh`) must be installed and
 authenticated (`gh auth login`); the app calls `gh api` so it reuses that token.
 Self-hosted runner stats are shown only when the token has admin rights on the
-repository, and cancelling runs needs write access to it.
+repository (or on the organisation), and cancelling runs needs write access.
 
 ## Usage
 
@@ -17,6 +17,7 @@ repository, and cancelling runs needs write access to it.
 cargo run --release                                  # defaults to uutils/coreutils
 cargo run --release -- uutils/findutils --interval 30
 cargo run --release -- https://github.com/rust-lang/cargo
+cargo run --release -- uutils                        # the whole organisation
 cargo run --release -- --once                        # plain text summary, no TUI
 ```
 
@@ -34,12 +35,29 @@ cargo run --release -- --once                        # plain text summary, no TU
 
 Nothing is ever cancelled without a confirmation prompt.
 
+## Repository or organisation
+
+GitHub exposes workflow runs **per repository only**: there is no organisation-wide
+runs endpoint. An argument without a `/` is therefore treated as an organisation
+(or user) name, expanded into its repositories, and the results are merged into a
+single view - the header then shows `owner/*` and how many repositories it covers.
+
+Archived, disabled and forked repositories are skipped, and the remaining ones are
+queried a few at a time. A repository that cannot be read (no access, Actions
+disabled) is listed as a warning in the header instead of failing the refresh.
+Each repository costs two API calls per refresh, so `--interval` matters more here:
+with a few dozen repositories, the default 60s already uses a good share of the
+5000 calls/hour budget.
+
 ## Panes
 
 - **Workflows** - queued and running counts per workflow, with the longest wait.
+  In organisation mode, rows are grouped per `repository / workflow`, and the run
+  panes gain a `repo` column.
 - **Queued runs** - queued runs, oldest first: what is actually blocking.
 - **Running** - runs currently executing.
 
 Counts come from the API `total_count`, so they are exact. The per-run lists are
-sampled (up to 400 queued runs) to keep the refresh cheap; the pane title says so
-when the list is truncated.
+sampled (up to 400 queued runs for a single repository, 100 per repository in
+organisation mode) to keep the refresh cheap; the pane title says so when the list
+is truncated.

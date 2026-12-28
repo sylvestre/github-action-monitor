@@ -3,6 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/github-action-monitor.svg)](https://crates.io/crates/github-action-monitor)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/sylvestre/github-action-monitor/blob/main/LICENSE)
 [![dependency status](https://deps.rs/repo/github/sylvestre/github-action-monitor/status.svg)](https://deps.rs/repo/github/sylvestre/github-action-monitor)
+[![CodeCov](https://codecov.io/gh/sylvestre/github-action-monitor/branch/main/graph/badge.svg)](https://codecov.io/gh/sylvestre/github-action-monitor)
 
 A terminal dashboard for the GitHub Actions queue of a repository - or of a whole
 organisation: how many runs are queued, which workflows they belong to, and how

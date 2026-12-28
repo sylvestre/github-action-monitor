@@ -10,6 +10,17 @@ readme = "README.md"
 keywords = ["github", "actions", "ci", "tui", "dashboard"]
 categories = ["command-line-utilities", "development-tools"]
 
+# Where 'cargo binstall' finds the archives that 'dist' attaches to the releases.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "txz"
+
+# The zip archives have no top-level directory.
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
 [dependencies]
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
@@ -18,6 +29,11 @@ crossterm = "0.29"
 ratatui = "0.29"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+# The profile that 'dist' builds the release artifacts with.
+[profile.dist]
+inherits = "release"
+lto = "thin"
 
 [lints.clippy]
 all = "warn"

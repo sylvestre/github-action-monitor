@@ -18,6 +18,16 @@ authenticated (`gh auth login`); the app calls `gh api` so it reuses that token.
 Self-hosted runner stats are shown only when the token has admin rights on the
 repository (or on the organisation), and cancelling runs needs write access.
 
+## Installation
+
+```bash
+cargo binstall github-action-monitor   # prebuilt binary
+cargo install github-action-monitor    # from source
+```
+
+Prebuilt binaries for Linux, macOS and Windows are also attached to the
+[releases](https://github.com/sylvestre/github-action-monitor/releases).
+
 ## Usage
 
 ```bash

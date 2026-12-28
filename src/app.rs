@@ -189,9 +189,9 @@ impl App {
     pub fn queued_by_age(&self) -> Vec<&Run> {
         let mut runs: Vec<&Run> = self
             .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.queued.iter().collect())
-            .unwrap_or_default();
+            .iter()
+            .flat_map(|snapshot| &snapshot.queued)
+            .collect();
         runs.sort_by_key(|run| run.created_at);
         runs
     }
@@ -199,9 +199,9 @@ impl App {
     pub fn running_by_age(&self) -> Vec<&Run> {
         let mut runs: Vec<&Run> = self
             .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.in_progress.iter().collect())
-            .unwrap_or_default();
+            .iter()
+            .flat_map(|snapshot| &snapshot.in_progress)
+            .collect();
         runs.sort_by_key(|run| run.created_at);
         runs
     }
@@ -265,16 +265,15 @@ impl App {
                     Pending {
                         runs: self
                             .snapshot
-                            .as_ref()
-                            .map(|snapshot| {
+                            .iter()
+                            .flat_map(|snapshot| {
                                 snapshot
                                     .queued
                                     .iter()
                                     .filter(|run| run.group_key(with_repo) == name)
                                     .map(|run| (run.repo.clone(), run.id))
-                                    .collect()
                             })
-                            .unwrap_or_default(),
+                            .collect(),
                         label: name,
                         force,
                     }

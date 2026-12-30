@@ -2,6 +2,7 @@
 
 mod app;
 mod github;
+mod hidden;
 mod ui;
 
 use std::time::Duration;
@@ -14,6 +15,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 
 use crate::app::{Action, App, Pane, format_oldest};
 use crate::github::Target;
+use crate::hidden::Hidden;
 
 #[derive(Parser)]
 #[command(
@@ -64,12 +66,16 @@ fn normalize_target(input: &str) -> Target {
 }
 
 fn print_once(target: &Target) -> Result<()> {
-    let snapshot = github::snapshot(target)?;
+    let mut snapshot = github::snapshot(target)?;
+    let hidden = Hidden::load()?.take_from(&mut snapshot);
     println!("{target}");
     if target.is_owner() {
         println!("repos       {}", snapshot.repos);
     }
     println!("queued      {}", snapshot.queued_total);
+    if !hidden.is_empty() {
+        println!("hidden      {}", hidden.len());
+    }
     println!("in progress {}", snapshot.in_progress_total);
     if let Some(oldest) = snapshot.queued.iter().map(github::Run::since).min() {
         println!(
@@ -145,6 +151,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('k') | KeyCode::Delete => app.request_kill(Action::Cancel),
         KeyCode::Char('K') => app.request_kill(Action::ForceCancel),
         KeyCode::Char('D') => app.request_delete(),
+        KeyCode::Char('H') => app.hide_selected(),
+        KeyCode::Char('U') => app.show_hidden(),
         _ => {}
     }
     true

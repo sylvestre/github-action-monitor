@@ -115,6 +115,12 @@ fn summary_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             format!("queued {}", snapshot.queued_total),
             Style::default().fg(Color::Yellow).bold(),
         ));
+        if !app.hidden_runs.is_empty() {
+            spans.push(Span::styled(
+                format!(" (+{} hidden, U shows)", app.hidden_runs.len()),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
         spans.push(Span::raw("   "));
         spans.push(Span::styled(
             format!("running {}", snapshot.in_progress_total),
@@ -346,7 +352,7 @@ fn bordered(title: &str) -> Block<'static> {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hint = app.status.clone().unwrap_or_else(|| {
         format!(
-            "q quit  r refresh  p {}  tab/1-3 pane  arrows move  enter open  k kill  K force-kill  D delete stuck  next refresh in {}s",
+            "q quit  r refresh  p {}  tab/1-3 pane  arrows move  enter open  k kill  K force-kill  D delete stuck  H hide  next refresh in {}s",
             if app.paused { "resume" } else { "pause" },
             app.next_refresh_in().as_secs()
         )
@@ -483,6 +489,10 @@ mod tests {
             &render(&app, 100, 24),
             &["force-cancel 2 runs of CICD?", "y / enter confirm"],
         );
+        app.dismiss_kill();
+        app.select_pane(Pane::Queued);
+        app.hide_selected();
+        assert_shows(&render(&app, 100, 24), &["queued 1 (+1 hidden, U shows)"]);
         app.dismiss_kill();
         assert_shows(&render(&app, 100, 24), &["nothing was changed"]);
     }

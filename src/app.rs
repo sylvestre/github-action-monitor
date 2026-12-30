@@ -11,6 +11,7 @@ use crate::github::{
     Run, Snapshot, Target, cancel_run, count_jobs, delete_stuck_run, is_stuck_error,
     is_undeletable_error, snapshot,
 };
+use crate::hidden::Hidden;
 
 /// Number of samples kept for the queue-size sparkline.
 const HISTORY_LEN: usize = 120;
@@ -166,6 +167,9 @@ pub struct App {
     last_refresh: Instant,
     results: Receiver<Result<Snapshot, String>>,
     requests: Sender<Target>,
+    hidden: Hidden,
+    /// The hidden runs of the current snapshot, taken out of its queue.
+    pub hidden_runs: Vec<Run>,
     /// Runs GitHub refused to force-cancel, with their number of jobs.
     stuck: HashMap<(String, u64), u64>,
     kills: Receiver<Outcome>,
@@ -185,6 +189,10 @@ impl App {
             }
         });
 
+        match Hidden::load() {
+            Ok(hidden) => app.hidden = hidden,
+            Err(error) => app.status = Some(format!("{error:#}")),
+        }
         app.refresh();
         app
     }
@@ -211,6 +219,8 @@ impl App {
             last_refresh: Instant::now(),
             results,
             requests,
+            hidden: Hidden::default(),
+            hidden_runs: Vec::new(),
             stuck: HashMap::new(),
             kills,
             kills_done,
@@ -235,12 +245,14 @@ impl App {
         while let Ok(result) = self.results.try_recv() {
             self.loading = false;
             match result {
-                Ok(snapshot) => {
+                Ok(mut snapshot) => {
+                    let hidden_runs = self.hidden.take_from(&mut snapshot);
                     if self.history.len() == HISTORY_LEN {
                         self.history.pop_front();
                     }
                     self.history.push_back(snapshot.queued_total);
                     let selected = self.selected_row();
+                    self.hidden_runs = hidden_runs;
                     self.snapshot = Some(snapshot);
                     self.error = None;
                     self.reselect(selected);
@@ -446,6 +458,44 @@ impl App {
         }
     }
 
+    /// Hides the highlighted queued run, in the next sessions too.
+    pub fn hide_selected(&mut self) {
+        let run = self.selected_run().filter(|_| self.pane == Pane::Queued);
+        let Some(run) = run.cloned() else {
+            self.status = Some("select a run in the Queued pane to hide it".into());
+            return;
+        };
+        self.status = Some(match self.hidden.hide(&run) {
+            Ok(()) => format!(
+                "{} on {} is hidden, U shows it again",
+                run.workflow(),
+                run.branch()
+            ),
+            Err(error) => format!("{error:#}"),
+        });
+        if let Some(snapshot) = &mut self.snapshot {
+            self.hidden_runs.extend(self.hidden.take_from(snapshot));
+        }
+        self.reselect(None);
+    }
+
+    /// Shows the hidden runs of the current queue again.
+    pub fn show_hidden(&mut self) {
+        let selected = self.selected_row();
+        self.status = Some(match self.hidden.show(&self.hidden_runs) {
+            Ok(()) => {
+                let count = self.hidden_runs.len();
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot.queued_total += count as u64;
+                    snapshot.queued.append(&mut self.hidden_runs);
+                }
+                format!("{count} hidden run(s) shown again")
+            }
+            Err(error) => format!("{error:#}"),
+        });
+        self.reselect(selected);
+    }
+
     pub fn dismiss_kill(&mut self) {
         self.pending = None;
         self.status = Some("dismissed - nothing was changed".into());
@@ -527,7 +577,9 @@ fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
         ));
     }
     if undeletable > 0 {
-        parts.push("GitHub refuses to delete this run: contact its support".into());
+        parts.push(
+            "GitHub refuses to delete this run: contact its support, or hide it with H".into(),
+        );
     }
     if !failures.is_empty() {
         parts.push(format!(
@@ -761,6 +813,27 @@ pub mod tests {
     }
 
     #[test]
+    fn a_hidden_run_stays_out_of_the_queue_until_shown_again() {
+        let runs = || vec![recent_run(1, "Docs", 900), recent_run(2, "CICD", 5)];
+        let mut app = queue(runs());
+        app.hide_selected();
+        assert_eq!(app.selected_run().unwrap().id, 2);
+        assert_eq!(app.oldest_queued().unwrap().num_minutes(), 5);
+        assert_eq!(app.workflow_stats().len(), 1);
+
+        refresh_with(&mut app, snapshot_of(runs(), vec![]));
+        assert_eq!(app.pane_runs().len(), 1);
+        assert_eq!(app.hidden_runs.len(), 1);
+        assert_eq!(app.snapshot.as_ref().unwrap().queued_total, 1);
+
+        app.show_hidden();
+        assert_eq!(app.pane_runs().len(), 2);
+        assert_eq!(app.hidden_runs.len(), 0);
+        assert_eq!(app.snapshot.as_ref().unwrap().queued_total, 2);
+        assert_eq!(app.selected_run().unwrap().id, 2);
+    }
+
+    #[test]
     fn a_deleted_run_leaves_the_list_at_once() {
         let mut app = queue(vec![recent_run(1, "Docs", 9), recent_run(2, "CICD", 5)]);
         app.forget(&[("uutils/coreutils".to_owned(), 1)]);
@@ -802,7 +875,7 @@ pub mod tests {
             kill(Action::Delete { jobs: 0 }),
             vec![Err(Failure::Undeletable)],
         );
-        assert!(refused.message.contains("contact its support"));
+        assert!(refused.message.contains("hide it with H"));
         assert!(!refused.refresh);
         assert!(
             result

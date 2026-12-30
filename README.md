@@ -49,6 +49,8 @@ cargo run --release -- --once                        # plain text summary, no TU
 | `k` | cancel the selected run (the whole workflow queue in the Workflows pane) |
 | `K` | force-cancel, for runs GitHub refuses to cancel |
 | `D` | permanently delete the selected queued run, for the ones stuck in `queued` that even `K` cannot cancel |
+| `H` | hide the selected queued run, for the ones that `D` cannot delete either |
+| `U` | show the hidden runs again |
 | `y` / `n` | confirm or dismiss a pending cancellation |
 
 Nothing is ever cancelled or deleted without a confirmation prompt.
@@ -58,6 +60,12 @@ its jobs were never created or because its state is inconsistent. Such a run can
 be deleted, with `D`, which refuses the runs queued for less than a day. When the run
 has jobs, try `K` first: `D` accepts it only once GitHub refused the force-cancel, as
 the logs of these jobs are deleted too.
+
+GitHub even refuses to delete some of them ("Could not delete the workflow run"): only
+its support can help then. `H` hides such a run from the lists, the counters and the
+longest wait. The hidden runs are remembered in
+`~/.local/state/github-action-monitor/hidden-runs` (`XDG_STATE_HOME` is honoured;
+`%LOCALAPPDATA%` is used on Windows).
 
 ## Repository or organisation
 

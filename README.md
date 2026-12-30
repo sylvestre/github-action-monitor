@@ -62,7 +62,8 @@ single view - the header then shows `owner/*` and how many repositories it cover
 Archived, disabled and forked repositories are skipped, and the remaining ones are
 queried a few at a time. A repository that cannot be read (no access, Actions
 disabled) is listed as a warning in the header instead of failing the refresh.
-Each repository costs two API calls per refresh, so `--interval` matters more here:
+Each repository costs two API calls per refresh (a few more when it has over 100
+queued or running runs), so `--interval` matters more here:
 with a few dozen repositories, the default 60s already uses a good share of the
 5000 calls/hour budget.
 
@@ -75,12 +76,13 @@ with a few dozen repositories, the default 60s already uses a good share of the
 - **Running** - runs currently executing.
 
 Counts come from the API `total_count`, so they are exact. The per-run lists are
-sampled (up to 400 queued runs for a single repository, 100 per repository in
-organisation mode) to keep the refresh cheap; the pane title says so when the list
-is truncated.
+sampled to keep the refresh cheap: past 400 queued runs for a single repository, or
+200 per repository in organisation mode, only the newest and the oldest ones are
+fetched. The title of the queued pane says so when the list is truncated.
 
 Waiting times are counted from the latest attempt, so re-running an old run does not
-make it look stuck.
+make it look stuck. With several thousand queued runs the oldest one may be out of
+reach; the header then shows `oldest wait over ...`.
 
 ## License
 

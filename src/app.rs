@@ -450,11 +450,18 @@ pub fn format_age(delta: TimeDelta) -> String {
     }
 }
 
+/// The longest wait of a snapshot, or a lower bound when older runs exist that
+/// GitHub did not return.
+pub fn format_oldest(age: TimeDelta, known: bool) -> String {
+    let prefix = if known { "" } else { "over " };
+    format!("{prefix}{}", format_age(age))
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::time::Duration;
 
-    use super::{App, Pane, Pending, format_age, workflow_stats};
+    use super::{App, Pane, Pending, format_age, format_oldest, workflow_stats};
     use crate::github::{Run, Snapshot, Target};
     use chrono::{DateTime, Local, TimeDelta, Utc};
 
@@ -475,6 +482,7 @@ pub mod tests {
             in_progress,
             runners: Vec::new(),
             queued_truncated: false,
+            oldest_known: true,
             repos: 1,
             failures: Vec::new(),
         }
@@ -547,6 +555,12 @@ pub mod tests {
         refresh_with(&mut app, snapshot_of(queued, vec![]));
         assert_eq!(app.selected, 0);
         assert_eq!(app.workflow_stats()[app.selected].name, "Docs");
+    }
+
+    #[test]
+    fn an_unreachable_oldest_run_gives_a_lower_bound() {
+        assert_eq!(format_oldest(TimeDelta::hours(51), true), "2d 03h");
+        assert_eq!(format_oldest(TimeDelta::hours(51), false), "over 2d 03h");
     }
 
     fn run(workflow: &str, minutes_ago: i64) -> Run {

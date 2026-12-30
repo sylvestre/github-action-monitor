@@ -12,7 +12,7 @@ use clap::Parser;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::app::{App, Pane, format_age};
+use crate::app::{App, Pane, format_oldest};
 use crate::github::Target;
 
 #[derive(Parser)]
@@ -72,7 +72,10 @@ fn print_once(target: &Target) -> Result<()> {
     println!("queued      {}", snapshot.queued_total);
     println!("in progress {}", snapshot.in_progress_total);
     if let Some(oldest) = snapshot.queued.iter().map(github::Run::since).min() {
-        println!("oldest wait {}", format_age(Utc::now() - oldest));
+        println!(
+            "oldest wait {}",
+            format_oldest(Utc::now() - oldest, snapshot.oldest_known)
+        );
     }
     for failure in &snapshot.failures {
         eprintln!("warning: {failure}");

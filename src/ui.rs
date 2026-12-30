@@ -9,7 +9,7 @@ use ratatui::widgets::{
     Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 
-use crate::app::{App, Pane, format_age};
+use crate::app::{App, Pane, format_age, format_oldest};
 
 /// Longest message shown in the header, in lines.
 const MAX_MESSAGE_LINES: usize = 3;
@@ -122,7 +122,10 @@ fn summary_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         ));
         if let Some(oldest) = app.oldest_queued() {
             spans.push(Span::raw("   "));
-            spans.push(Span::raw(format!("oldest wait {}", format_age(oldest))));
+            spans.push(Span::raw(format!(
+                "oldest wait {}",
+                format_oldest(oldest, snapshot.oldest_known)
+            )));
         }
         if !snapshot.runners.is_empty() {
             let busy = snapshot.runners.iter().filter(|runner| runner.busy).count();
@@ -439,13 +442,14 @@ mod tests {
                 busy,
             })
             .into();
+        snapshot.oldest_known = false;
         let app = app_with(repo(), Ok(snapshot));
         assert_shows(
             &render(&app, 140, 24),
             &[
                 "queued 2",
                 "running 1",
-                "oldest wait 3h 05m",
+                "oldest wait over 3h 05m",
                 "self-hosted 1/2 busy (3 registered)",
                 "2 workflows",
             ],

@@ -1,19 +1,25 @@
 //! Talks to the GitHub REST API through the `gh` CLI, so we reuse its auth.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::process::Command;
 use std::thread;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use serde::Deserialize;
 
 /// How many pages of 100 runs we pull to build the per-workflow breakdown.
 const MAX_SAMPLED_PAGES: u32 = 4;
-/// Same, per repository, when watching a whole owner - one call each keeps the
-/// rate limit usable with a few dozen repositories.
-const MAX_SAMPLED_PAGES_PER_REPO: u32 = 1;
+/// Same, per repository, when watching a whole owner. The second page (the oldest
+/// runs) is only requested when the first one is full, so the usual cost is still
+/// one call.
+const MAX_SAMPLED_PAGES_PER_REPO: u32 = 2;
 const PAGE_SIZE: u32 = 100;
+/// GitHub returns nothing past the 1000th result of a filtered listing.
+const MAX_REACHABLE_PAGES: u32 = 10;
+/// How many times we move past that limit to find the oldest runs.
+const MAX_WINDOWS: u32 = 5;
 /// Pages of the repository listing we walk when watching an owner.
 const MAX_REPO_PAGES: u32 = 5;
 /// Repositories queried at the same time when watching an owner.
@@ -146,13 +152,15 @@ pub struct Snapshot {
     pub fetched_at: DateTime<Local>,
     pub queued_total: u64,
     pub in_progress_total: u64,
-    /// Up to `MAX_SAMPLED_PAGES * PAGE_SIZE` queued runs, newest first as GitHub returns them.
+    /// The newest and the oldest queued runs; the middle is missing when there are too many.
     pub queued: Vec<Run>,
     pub in_progress: Vec<Run>,
     /// Empty when the token cannot read self-hosted runners (needs admin).
     pub runners: Vec<Runner>,
     /// True when `queued` holds fewer runs than `queued_total`.
     pub queued_truncated: bool,
+    /// False when the queue is so long that its oldest runs could not be reached.
+    pub oldest_known: bool,
     /// Number of repositories behind this snapshot (1 for a single repository).
     pub repos: usize,
     /// Repositories that could not be read; the rest of the snapshot is still valid.
@@ -183,9 +191,20 @@ fn gh_api_method(method: &str, path: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn fetch_runs(repo: &str, status: &str, page: u32) -> Result<RunsResponse> {
-    let path =
+/// One page of runs, newest first; `before` leaves out the runs created after it.
+fn fetch_runs(
+    repo: &str,
+    status: &str,
+    before: Option<DateTime<Utc>>,
+    page: u32,
+) -> Result<RunsResponse> {
+    let mut path =
         format!("repos/{repo}/actions/runs?status={status}&per_page={PAGE_SIZE}&page={page}");
+    if let Some(before) = before {
+        // `created=<=...`, percent-encoded.
+        path.push_str("&created=%3C%3D");
+        path.push_str(&before.to_rfc3339_opts(SecondsFormat::Secs, true));
+    }
     let body = gh_api(&path)?;
     let mut response: RunsResponse =
         serde_json::from_slice(&body).with_context(|| format!("unexpected JSON from {path}"))?;
@@ -252,18 +271,63 @@ pub fn owner_repos(owner: &str) -> Result<Vec<String>> {
         .with_context(|| format!("could not list the repositories of {owner}"))
 }
 
-fn collect(repo: &str, status: &str, max_pages: u32) -> Result<(u64, Vec<Run>)> {
-    let first = fetch_runs(repo, status, 1)?;
+/// Runs sampled from a listing that may be too long to read entirely.
+struct Sample {
+    total: u64,
+    runs: Vec<Run>,
+    /// False when the oldest runs were out of reach.
+    oldest_known: bool,
+}
+
+/// Reads the first page (the newest runs), then up to `max_pages - 1` pages from
+/// the end: the runs waiting for the longest time are the ones that matter.
+///
+/// `fetch` returns one page, given the `before` limit and the page number.
+fn collect<F>(max_pages: u32, fetch: F) -> Result<Sample>
+where
+    F: Fn(Option<DateTime<Utc>>, u32) -> Result<RunsResponse>,
+{
+    let page_count = |total: u64| total.div_ceil(u64::from(PAGE_SIZE));
+
+    let first = fetch(None, 1)?;
     let total = first.total_count;
     let mut runs = first.workflow_runs;
+    let mut pages = page_count(total);
+    let mut before = None;
 
-    let pages_available = total.div_ceil(u64::from(PAGE_SIZE));
-    let pages = pages_available.min(u64::from(max_pages));
-    for page in 2..=pages {
-        let page = u32::try_from(page).unwrap_or(u32::MAX);
-        runs.extend(fetch_runs(repo, status, page)?.workflow_runs);
+    // The end of a long listing is not reachable by page number: restart from the
+    // last run we can see until what remains fits.
+    for _ in 0..MAX_WINDOWS {
+        if pages <= u64::from(MAX_REACHABLE_PAGES) {
+            break;
+        }
+        let tail = fetch(before, MAX_REACHABLE_PAGES)?.workflow_runs;
+        let Some(last) = tail.last() else {
+            break;
+        };
+        before = Some(last.created_at);
+        runs.extend(tail);
+        let window = fetch(before, 1)?;
+        pages = page_count(window.total_count);
+        runs.extend(window.workflow_runs);
     }
-    Ok((total, runs))
+
+    let oldest_known = pages <= u64::from(MAX_REACHABLE_PAGES);
+    let last_page =
+        u32::try_from(pages).map_or(MAX_REACHABLE_PAGES, |pages| pages.min(MAX_REACHABLE_PAGES));
+    let first_page = last_page.saturating_sub(max_pages.saturating_sub(2)).max(2);
+    for page in first_page..=last_page {
+        runs.extend(fetch(before, page)?.workflow_runs);
+    }
+
+    // Windows overlap, and the queue moves between two calls.
+    let mut seen = HashSet::new();
+    runs.retain(|run| seen.insert(run.id));
+    Ok(Sample {
+        total,
+        runs,
+        oldest_known,
+    })
 }
 
 /// Queued and running runs of one repository.
@@ -272,16 +336,22 @@ struct RepoQueue {
     in_progress_total: u64,
     queued: Vec<Run>,
     in_progress: Vec<Run>,
+    oldest_known: bool,
 }
 
 fn repo_queue(repo: &str, max_pages: u32) -> Result<RepoQueue> {
-    let (queued_total, queued) = collect(repo, "queued", max_pages)?;
-    let (in_progress_total, in_progress) = collect(repo, "in_progress", max_pages.min(1))?;
+    let queued = collect(max_pages, |before, page| {
+        fetch_runs(repo, "queued", before, page)
+    })?;
+    let in_progress = collect(max_pages.min(2), |before, page| {
+        fetch_runs(repo, "in_progress", before, page)
+    })?;
     Ok(RepoQueue {
-        queued_total,
-        in_progress_total,
-        queued,
-        in_progress,
+        queued_total: queued.total,
+        in_progress_total: in_progress.total,
+        queued: queued.runs,
+        in_progress: in_progress.runs,
+        oldest_known: queued.oldest_known,
     })
 }
 
@@ -302,6 +372,7 @@ pub fn snapshot(target: &Target) -> Result<Snapshot> {
         in_progress: Vec::new(),
         runners: fetch_runners(target),
         queued_truncated: false,
+        oldest_known: true,
         repos: repos.len(),
         failures: Vec::new(),
     };
@@ -326,6 +397,7 @@ pub fn snapshot(target: &Target) -> Result<Snapshot> {
                     snapshot.queued_total += queue.queued_total;
                     snapshot.in_progress_total += queue.in_progress_total;
                     snapshot.queued_truncated |= (queue.queued.len() as u64) < queue.queued_total;
+                    snapshot.oldest_known &= queue.oldest_known;
                     snapshot.queued.extend(queue.queued);
                     snapshot.in_progress.extend(queue.in_progress);
                 }
@@ -353,9 +425,11 @@ pub fn cancel_run(repo: &str, id: u64, force: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use std::cell::RefCell;
 
-    use super::Run;
+    use chrono::{DateTime, Utc};
+
+    use super::{PAGE_SIZE, Run, RunsResponse, Sample, collect};
 
     /// Run number `id`, created `id` seconds after the epoch.
     fn run(id: u64) -> Run {
@@ -371,6 +445,81 @@ mod tests {
             started_at: None,
             repo: "uutils/coreutils".to_owned(),
         }
+    }
+
+    /// Collects from a fake GitHub holding the runs `1..=total`, with its
+    /// 1000-result limit. Returns the sample and the number of calls.
+    fn collect_from(total: u64, max_pages: u32) -> (Sample, usize) {
+        let calls = RefCell::new(0);
+        let sample = collect(max_pages, |before: Option<DateTime<Utc>>, page| {
+            *calls.borrow_mut() += 1;
+            let newest = before.map_or(total, |before| {
+                total.min(u64::try_from(before.timestamp()).unwrap())
+            });
+            let skipped = u64::from((page - 1) * PAGE_SIZE);
+            let workflow_runs = if page > 10 {
+                Vec::new()
+            } else {
+                (1..=newest)
+                    .rev()
+                    .skip(usize::try_from(skipped).unwrap())
+                    .take(PAGE_SIZE as usize)
+                    .map(run)
+                    .collect()
+            };
+            Ok(RunsResponse {
+                total_count: newest,
+                workflow_runs,
+            })
+        })
+        .unwrap();
+        (sample, calls.into_inner())
+    }
+
+    fn has(sample: &Sample, id: u64) -> bool {
+        sample.runs.iter().any(|run| run.id == id)
+    }
+
+    #[test]
+    fn a_short_queue_is_read_entirely_with_as_few_calls_as_possible() {
+        for (total, calls) in [(0, 1), (42, 1), (100, 1), (101, 2), (400, 4)] {
+            let (sample, used) = collect_from(total, 4);
+            assert_eq!(sample.runs.len() as u64, total);
+            assert_eq!(used, calls, "{total} runs");
+            assert!(sample.oldest_known);
+        }
+    }
+
+    #[test]
+    fn a_long_queue_keeps_its_newest_and_oldest_runs() {
+        for max_pages in [2, 4] {
+            let (sample, calls) = collect_from(950, max_pages);
+            assert_eq!(sample.total, 950);
+            assert_eq!(calls, max_pages as usize);
+            assert!(has(&sample, 1) && has(&sample, 950));
+        }
+    }
+
+    #[test]
+    fn the_oldest_run_is_found_past_the_1000_results_limit() {
+        for total in [1001, 1725, 4000] {
+            let (sample, _) = collect_from(total, 4);
+            assert_eq!(sample.total, total);
+            assert!(sample.oldest_known);
+            assert!(has(&sample, 1) && has(&sample, total), "{total} runs");
+
+            let mut ids: Vec<u64> = sample.runs.iter().map(|run| run.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), sample.runs.len(), "a run is listed twice");
+        }
+    }
+
+    #[test]
+    fn an_endless_queue_is_given_up_on_and_says_so() {
+        let (sample, calls) = collect_from(20_000, 4);
+        assert!(!sample.oldest_known);
+        assert!(calls < 20);
     }
 
     #[test]

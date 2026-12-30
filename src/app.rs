@@ -343,8 +343,8 @@ impl App {
             self.status = Some("nothing to open in this pane".into());
             return;
         };
-        self.status = match std::process::Command::new("xdg-open").arg(&url).spawn() {
-            Ok(_) => Some(format!("opened {url}")),
+        self.status = match open::that_detached(&url) {
+            Ok(()) => Some(format!("opened {url}")),
             Err(error) => Some(format!("could not open browser: {error}")),
         };
     }

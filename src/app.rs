@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::github::{Run, Snapshot, Target, cancel_run, snapshot};
+use crate::github::{
+    Run, Snapshot, Target, cancel_run, delete_ghost_run, is_ghost_error, snapshot,
+};
 
 /// Number of samples kept for the queue-size sparkline.
 const HISTORY_LEN: usize = 120;
@@ -55,18 +57,59 @@ enum RowId {
     Run(String, u64),
 }
 
+/// A run may have no job yet because it was just triggered: only those queued for
+/// longer than this can be deleted.
+const MIN_GHOST_AGE: TimeDelta = TimeDelta::days(1);
+
+/// What to do with the selected runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Cancel,
+    ForceCancel,
+    /// Removes a run stuck in the queue without any job, which GitHub refuses to
+    /// cancel.
+    Delete,
+}
+
+impl Action {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::ForceCancel => "force-cancel",
+            Self::Delete => "permanently delete",
+        }
+    }
+
+    fn apply(self, repo: &str, id: u64) -> anyhow::Result<()> {
+        match self {
+            Self::Cancel => cancel_run(repo, id, false),
+            Self::ForceCancel => cancel_run(repo, id, true),
+            Self::Delete => delete_ghost_run(repo, id),
+        }
+    }
+}
+
+/// How a confirmed action ended.
+struct Outcome {
+    message: String,
+    /// Runs that no longer exist, to drop without waiting for a refresh.
+    deleted: Vec<(String, u64)>,
+    /// False when nothing was changed on GitHub.
+    refresh: bool,
+}
+
 /// A cancellation waiting for the user to confirm it.
 pub struct Pending {
     /// The runs to kill, as `(repository, run id)` - a single confirmation may
     /// span several repositories when a whole owner is watched.
     pub runs: Vec<(String, u64)>,
     pub label: String,
-    pub force: bool,
+    pub action: Action,
 }
 
 impl Pending {
     pub fn question(&self) -> String {
-        let verb = if self.force { "force-cancel" } else { "cancel" };
+        let verb = self.action.verb();
         match self.runs.len() {
             1 => format!("{verb} {}?", self.label),
             count => format!("{verb} {count} runs of {}?", self.label),
@@ -91,8 +134,8 @@ pub struct App {
     last_refresh: Instant,
     results: Receiver<Result<Snapshot, String>>,
     requests: Sender<Target>,
-    kills: Receiver<Result<String, String>>,
-    kills_done: Sender<Result<String, String>>,
+    kills: Receiver<Outcome>,
+    kills_done: Sender<Outcome>,
 }
 
 impl App {
@@ -117,7 +160,7 @@ impl App {
     fn idle(target: Target, interval: Duration) -> (Self, Receiver<Target>, SnapshotSender) {
         let (requests, jobs) = channel::<Target>();
         let (answers, results) = channel::<Result<Snapshot, String>>();
-        let (kills_done, kills) = channel::<Result<String, String>>();
+        let (kills_done, kills) = channel::<Outcome>();
 
         let app = Self {
             target,
@@ -171,13 +214,11 @@ impl App {
             }
         }
 
-        while let Ok(result) = self.kills.try_recv() {
-            match result {
-                Ok(message) => {
-                    self.status = Some(message);
-                    self.refresh();
-                }
-                Err(message) => self.status = Some(format!("cancel failed: {message}")),
+        while let Ok(outcome) = self.kills.try_recv() {
+            self.status = Some(outcome.message);
+            self.forget(&outcome.deleted);
+            if outcome.refresh {
+                self.refresh();
             }
         }
 
@@ -232,6 +273,22 @@ impl App {
             Pane::Workflows => self.workflow_stats().len(),
             Pane::Queued | Pane::Running => self.pane_runs().len(),
         }
+    }
+
+    /// Drops deleted runs from the current snapshot.
+    fn forget(&mut self, deleted: &[(String, u64)]) {
+        let selected = self.selected_row();
+        if let Some(snapshot) = &mut self.snapshot {
+            let before = snapshot.queued.len();
+            snapshot.queued.retain(|run| {
+                !deleted
+                    .iter()
+                    .any(|(repo, id)| *id == run.id && *repo == run.repo)
+            });
+            let dropped = (before - snapshot.queued.len()) as u64;
+            snapshot.queued_total = snapshot.queued_total.saturating_sub(dropped);
+        }
+        self.reselect(selected);
     }
 
     fn selected_row(&self) -> Option<RowId> {
@@ -296,7 +353,7 @@ impl App {
 
     /// Asks for confirmation before cancelling what is currently highlighted:
     /// one run in the run panes, every sampled queued run of a workflow otherwise.
-    pub fn request_kill(&mut self, force: bool) {
+    pub fn request_kill(&mut self, action: Action) {
         self.pending = match self.pane {
             Pane::Workflows => {
                 let with_repo = self.target.is_owner();
@@ -315,14 +372,14 @@ impl App {
                             })
                             .collect(),
                         label: name,
-                        force,
+                        action,
                     }
                 })
             }
             Pane::Queued | Pane::Running => self.selected_run().map(|run| Pending {
                 runs: vec![(run.repo.clone(), run.id)],
                 label: format!("{} on {}", run.workflow(), run.branch()),
-                force,
+                action,
             }),
         };
 
@@ -336,9 +393,24 @@ impl App {
         }
     }
 
+    /// Asks for confirmation before deleting the highlighted run. One run at a
+    /// time, and only from the queue: there is no way back.
+    pub fn request_delete(&mut self) {
+        let run = self.selected_run().filter(|_| self.pane == Pane::Queued);
+        let Some(run) = run else {
+            self.status = Some("select a run in the Queued pane to delete it".into());
+            return;
+        };
+        if run.waiting_for(Utc::now()) >= MIN_GHOST_AGE {
+            self.request_kill(Action::Delete);
+        } else {
+            self.status = Some("only runs queued for over a day can be deleted".into());
+        }
+    }
+
     pub fn dismiss_kill(&mut self) {
         self.pending = None;
-        self.status = Some("cancelled - nothing was killed".into());
+        self.status = Some("dismissed - nothing was changed".into());
     }
 
     pub fn confirm_kill(&mut self) {
@@ -346,26 +418,19 @@ impl App {
             return;
         };
         let done = self.kills_done.clone();
-        self.status = Some(format!("cancelling {} run(s)...", kill.runs.len()));
+        self.status = Some(format!(
+            "{}: {} run(s) in progress...",
+            kill.action.verb(),
+            kill.runs.len()
+        ));
 
         thread::spawn(move || {
-            let total = kill.runs.len();
-            let mut failures = Vec::new();
-            for (repo, id) in kill.runs {
-                if let Err(error) = cancel_run(&repo, id, kill.force) {
-                    failures.push(format!("{repo}#{id}: {error:#}"));
-                }
-            }
-            let message = if failures.is_empty() {
-                Ok(format!("cancelled {total} run(s) of {}", kill.label))
-            } else {
-                Err(format!(
-                    "{}/{total} failed - {}",
-                    failures.len(),
-                    failures.join("; ")
-                ))
-            };
-            let _ = done.send(message);
+            let results = kill
+                .runs
+                .iter()
+                .map(|(repo, id)| kill.action.apply(repo, *id))
+                .collect();
+            let _ = done.send(outcome(kill, results));
         });
     }
 
@@ -391,6 +456,51 @@ impl App {
             Ok(()) => Some(format!("opened {url}")),
             Err(error) => Some(format!("could not open browser: {error}")),
         };
+    }
+}
+
+/// Sums up what happened to each run of `kill`, `results` being in the same order.
+fn outcome(kill: Pending, results: Vec<anyhow::Result<()>>) -> Outcome {
+    let total = kill.runs.len();
+    let verb = kill.action.verb();
+    let mut done = Vec::new();
+    let mut failures = Vec::new();
+    let mut ghosts = 0;
+
+    for ((repo, id), result) in kill.runs.into_iter().zip(results) {
+        match result {
+            Ok(()) => done.push((repo, id)),
+            Err(error) if is_ghost_error(&error) => ghosts += 1,
+            Err(error) => failures.push(format!("{repo}#{id}: {error:#}")),
+        }
+    }
+
+    // The hint comes first, the footer may be too short for the rest.
+    let mut parts = Vec::new();
+    if ghosts > 0 {
+        parts.push(format!(
+            "{ghosts} run(s) without any job cannot be cancelled: delete with D in the Queued pane"
+        ));
+    }
+    if !failures.is_empty() {
+        parts.push(format!(
+            "{verb}: {}/{total} failed - {}",
+            failures.len(),
+            failures.join("; ")
+        ));
+    }
+    if parts.is_empty() {
+        parts.push(format!("{verb}: {total} run(s) of {} done", kill.label));
+    }
+
+    Outcome {
+        message: parts.join("; "),
+        refresh: !done.is_empty(),
+        deleted: if kill.action == Action::Delete {
+            done
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -461,7 +571,7 @@ pub fn format_oldest(age: TimeDelta, known: bool) -> String {
 pub mod tests {
     use std::time::Duration;
 
-    use super::{App, Pane, Pending, format_age, format_oldest, workflow_stats};
+    use super::{Action, App, Pane, Pending, format_age, format_oldest, outcome, workflow_stats};
     use crate::github::{Run, Snapshot, Target};
     use chrono::{DateTime, Local, TimeDelta, Utc};
 
@@ -557,6 +667,77 @@ pub mod tests {
         assert_eq!(app.workflow_stats()[app.selected].name, "Docs");
     }
 
+    fn queue(runs: Vec<Run>) -> App {
+        let target = Target::Repo("uutils/coreutils".into());
+        let mut app = app_with(target, Ok(snapshot_of(runs, vec![])));
+        app.select_pane(Pane::Queued);
+        app
+    }
+
+    #[test]
+    fn only_an_old_queued_run_can_be_deleted() {
+        let mut app = queue(vec![
+            recent_run(1, "GnuComment", 60 * 24 * 80),
+            recent_run(2, "CICD", 60),
+        ]);
+        app.request_delete();
+        let pending = app.pending.take().unwrap();
+        assert_eq!(pending.action, Action::Delete);
+        assert_eq!(pending.runs, [("uutils/coreutils".to_owned(), 1)]);
+        assert_eq!(pending.question(), "permanently delete GnuComment on -?");
+
+        app.move_selection(1);
+        app.request_delete();
+        assert!(app.pending.is_none());
+        assert!(app.status.as_ref().unwrap().contains("over a day"));
+
+        // Never a whole workflow at once.
+        app.select_pane(Pane::Workflows);
+        app.request_delete();
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn a_deleted_run_leaves_the_list_at_once() {
+        let mut app = queue(vec![recent_run(1, "Docs", 9), recent_run(2, "CICD", 5)]);
+        app.forget(&[("uutils/coreutils".to_owned(), 1)]);
+        assert_eq!(app.snapshot.as_ref().unwrap().queued_total, 1);
+        assert_eq!(app.selected_run().unwrap().id, 2);
+    }
+
+    #[test]
+    fn the_outcome_points_at_the_delete_key_for_stuck_runs() {
+        let kill = |action| Pending {
+            runs: vec![("a/b".into(), 1), ("a/b".into(), 2)],
+            label: "CICD".into(),
+            action,
+        };
+        let stuck = || {
+            Err(anyhow::anyhow!(
+                "run that has not been queued yet. (HTTP 409)"
+            ))
+        };
+
+        let result = outcome(kill(Action::ForceCancel), vec![stuck(), stuck()]);
+        assert!(result.message.starts_with("2 run(s) without any job"));
+        assert!(!result.refresh);
+
+        let result = outcome(kill(Action::Cancel), vec![Ok(()), stuck()]);
+        assert!(result.message.contains("delete with D"));
+        assert!(result.refresh && result.deleted.is_empty());
+
+        let result = outcome(
+            kill(Action::Delete),
+            vec![Ok(()), Err(anyhow::anyhow!("it has 3 job(s)"))],
+        );
+        assert_eq!(result.deleted, [("a/b".to_owned(), 1)]);
+        assert!(
+            result
+                .message
+                .contains("1/2 failed - a/b#2: it has 3 job(s)")
+        );
+    }
+
     #[test]
     fn an_unreachable_oldest_run_gives_a_lower_bound() {
         assert_eq!(format_oldest(TimeDelta::hours(51), true), "2d 03h");
@@ -636,7 +817,7 @@ pub mod tests {
         let one = Pending {
             runs: vec![("uutils/coreutils".into(), 42)],
             label: "Fuzzing on topic-branch".into(),
-            force: false,
+            action: Action::Cancel,
         };
         assert_eq!(one.question(), "cancel Fuzzing on topic-branch?");
 
@@ -647,7 +828,7 @@ pub mod tests {
                 ("uutils/diffutils".into(), 3),
             ],
             label: "Benchmarks".into(),
-            force: true,
+            action: Action::ForceCancel,
         };
         assert_eq!(many.question(), "force-cancel 3 runs of Benchmarks?");
     }

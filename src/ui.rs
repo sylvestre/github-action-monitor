@@ -9,7 +9,7 @@ use ratatui::widgets::{
     Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 
-use crate::app::{App, Pane, format_age, format_oldest};
+use crate::app::{Action, App, Pane, format_age, format_oldest};
 
 /// Longest message shown in the header, in lines.
 const MAX_MESSAGE_LINES: usize = 3;
@@ -50,10 +50,10 @@ fn draw_confirmation(frame: &mut Frame, app: &App, area: Rect) {
     let [area] = horizontal.areas(area);
     let [area] = vertical.areas(area);
 
-    let color = if pending.force {
-        Color::Red
-    } else {
+    let color = if pending.action == Action::Cancel {
         Color::Yellow
+    } else {
+        Color::Red
     };
     let text = vec![
         Line::from(Span::styled(
@@ -346,7 +346,7 @@ fn bordered(title: &str) -> Block<'static> {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hint = app.status.clone().unwrap_or_else(|| {
         format!(
-            "q quit  r refresh  p {}  tab/1-3 pane  arrows move  enter open  k kill  K force-kill  next refresh in {}s",
+            "q quit  r refresh  p {}  tab/1-3 pane  arrows move  enter open  k kill  K force-kill  D delete stuck  next refresh in {}s",
             if app.paused { "resume" } else { "pause" },
             app.next_refresh_in().as_secs()
         )
@@ -365,7 +365,7 @@ mod tests {
 
     use super::draw;
     use crate::app::tests::{app_with, recent_run, snapshot_of};
-    use crate::app::{App, Pane};
+    use crate::app::{Action, App, Pane};
     use crate::github::{Runner, Target};
 
     fn repo() -> Target {
@@ -478,13 +478,13 @@ mod tests {
             vec![],
         );
         let mut app = app_with(repo(), Ok(snapshot));
-        app.request_kill(true);
+        app.request_kill(Action::ForceCancel);
         assert_shows(
             &render(&app, 100, 24),
             &["force-cancel 2 runs of CICD?", "y / enter confirm"],
         );
         app.dismiss_kill();
-        assert_shows(&render(&app, 100, 24), &["nothing was killed"]);
+        assert_shows(&render(&app, 100, 24), &["nothing was changed"]);
     }
 
     #[test]

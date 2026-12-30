@@ -12,7 +12,7 @@ use clap::Parser;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::app::{App, Pane, format_oldest};
+use crate::app::{Action, App, Pane, format_oldest};
 use crate::github::Target;
 
 #[derive(Parser)]
@@ -142,8 +142,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Home => app.select_edge(false),
         KeyCode::End => app.select_edge(true),
         KeyCode::Enter => app.open_selected(),
-        KeyCode::Char('k') | KeyCode::Delete => app.request_kill(false),
-        KeyCode::Char('K') => app.request_kill(true),
+        KeyCode::Char('k') | KeyCode::Delete => app.request_kill(Action::Cancel),
+        KeyCode::Char('K') => app.request_kill(Action::ForceCancel),
+        KeyCode::Char('D') => app.request_delete(),
         _ => {}
     }
     true

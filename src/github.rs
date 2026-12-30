@@ -131,6 +131,11 @@ struct RunsResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct JobsResponse {
+    total_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct RunnersResponse {
     runners: Vec<Runner>,
 }
@@ -412,8 +417,8 @@ pub fn snapshot(target: &Target) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
-/// Cancels a run. `force` uses the force-cancel endpoint, which also gets rid of
-/// runs GitHub refuses to cancel normally (the ones stuck in `queued` forever).
+/// Cancels a run. `force` uses the force-cancel endpoint, for the runs
+/// that do not react to a normal cancellation.
 pub fn cancel_run(repo: &str, id: u64, force: bool) -> Result<()> {
     let endpoint = if force { "force-cancel" } else { "cancel" };
     gh_api_method(
@@ -423,13 +428,33 @@ pub fn cancel_run(repo: &str, id: u64, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// True when a cancellation failed because the run only looks queued: GitHub
+/// never created its jobs, so there is nothing to cancel and it stays forever.
+pub fn is_ghost_error(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("has not been queued yet")
+}
+
+/// Deletes a run that cannot be cancelled. Refuses when it has jobs, as their
+/// logs would be lost.
+pub fn delete_ghost_run(repo: &str, id: u64) -> Result<()> {
+    let run = format!("repos/{repo}/actions/runs/{id}");
+    let path = format!("{run}/jobs?filter=all&per_page=1");
+    let jobs: JobsResponse = serde_json::from_slice(&gh_api(&path)?)
+        .with_context(|| format!("unexpected JSON from {path}"))?;
+    if jobs.total_count > 0 {
+        bail!("it has {} job(s), use K instead", jobs.total_count);
+    }
+    gh_api_method("DELETE", &run)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
     use chrono::{DateTime, Utc};
 
-    use super::{PAGE_SIZE, Run, RunsResponse, Sample, collect};
+    use super::{PAGE_SIZE, Run, RunsResponse, Sample, collect, is_ghost_error};
 
     /// Run number `id`, created `id` seconds after the epoch.
     fn run(id: u64) -> Run {
@@ -520,6 +545,16 @@ mod tests {
         let (sample, calls) = collect_from(20_000, 4);
         assert!(!sample.oldest_known);
         assert!(calls < 20);
+    }
+
+    #[test]
+    fn a_run_without_jobs_is_recognised_from_the_cancel_error() {
+        assert!(is_ghost_error(&anyhow::anyhow!(
+            "gh api x failed: gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)"
+        )));
+        assert!(!is_ghost_error(&anyhow::anyhow!(
+            "gh: Not Found (HTTP 404)"
+        )));
     }
 
     #[test]

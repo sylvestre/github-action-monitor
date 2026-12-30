@@ -47,10 +47,16 @@ cargo run --release -- --once                        # plain text summary, no TU
 | arrows, `PgUp` / `PgDn`, `Home` / `End` | move the selection |
 | `Enter` | open the selected run in a browser |
 | `k` | cancel the selected run (the whole workflow queue in the Workflows pane) |
-| `K` | force-cancel, for runs GitHub refuses to cancel (the ones stuck in `queued` forever) |
+| `K` | force-cancel, for runs GitHub refuses to cancel |
+| `D` | permanently delete the selected queued run, for the ones stuck in `queued` that even `K` cannot cancel |
 | `y` / `n` | confirm or dismiss a pending cancellation |
 
-Nothing is ever cancelled without a confirmation prompt.
+Nothing is ever cancelled or deleted without a confirmation prompt.
+
+GitHub sometimes lists a run as queued although it never created any job for it.
+Such a run stays there forever and cannot be cancelled ("Cannot cancel a workflow
+run that has not been queued yet"), only deleted. `D` refuses to delete a run that
+has jobs, or that was queued less than a day ago.
 
 ## Repository or organisation
 

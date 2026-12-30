@@ -49,6 +49,12 @@ pub struct WorkflowStat {
     pub oldest: TimeDelta,
 }
 
+/// What a row stands for, to find it again once a refresh moved it.
+enum RowId {
+    Workflow(String),
+    Run(String, u64),
+}
+
 /// A cancellation waiting for the user to confirm it.
 pub struct Pending {
     /// The runs to kill, as `(repository, run id)` - a single confirmation may
@@ -156,12 +162,13 @@ impl App {
                         self.history.pop_front();
                     }
                     self.history.push_back(snapshot.queued_total);
+                    let selected = self.selected_row();
                     self.snapshot = Some(snapshot);
                     self.error = None;
+                    self.reselect(selected);
                 }
                 Err(message) => self.error = Some(message),
             }
-            self.clamp_selection();
         }
 
         while let Ok(result) = self.kills.try_recv() {
@@ -223,13 +230,37 @@ impl App {
     fn pane_len(&self) -> usize {
         match self.pane {
             Pane::Workflows => self.workflow_stats().len(),
-            Pane::Queued => self.queued_by_age().len(),
-            Pane::Running => self.running_by_age().len(),
+            Pane::Queued | Pane::Running => self.pane_runs().len(),
         }
     }
 
-    fn clamp_selection(&mut self) {
-        self.selected = self.selected.min(self.pane_len().saturating_sub(1));
+    fn selected_row(&self) -> Option<RowId> {
+        if self.pane == Pane::Workflows {
+            let stat = self.workflow_stats().into_iter().nth(self.selected)?;
+            Some(RowId::Workflow(stat.name))
+        } else {
+            let run = self.selected_run()?;
+            Some(RowId::Run(run.repo.clone(), run.id))
+        }
+    }
+
+    /// Keeps the highlight on the same workflow or run after a refresh, or as
+    /// close as possible when that row is gone.
+    fn reselect(&mut self, row: Option<RowId>) {
+        let position = match row {
+            Some(RowId::Workflow(name)) => self
+                .workflow_stats()
+                .iter()
+                .position(|stat| stat.name == name),
+            Some(RowId::Run(repo, id)) => self
+                .pane_runs()
+                .iter()
+                .position(|run| run.id == id && run.repo == repo),
+            None => None,
+        };
+        self.selected = position
+            .unwrap_or(self.selected)
+            .min(self.pane_len().saturating_sub(1));
     }
 
     pub fn select_pane(&mut self, pane: Pane) {
@@ -338,13 +369,17 @@ impl App {
         });
     }
 
-    fn selected_run(&self) -> Option<&Run> {
-        let runs = match self.pane {
-            Pane::Workflows => return None,
+    /// The runs listed in the current pane, in display order.
+    pub fn pane_runs(&self) -> Vec<&Run> {
+        match self.pane {
+            Pane::Workflows => Vec::new(),
             Pane::Queued => self.queued_by_age(),
             Pane::Running => self.running_by_age(),
-        };
-        runs.get(self.selected).copied()
+        }
+    }
+
+    fn selected_run(&self) -> Option<&Run> {
+        self.pane_runs().get(self.selected).copied()
     }
 
     pub fn open_selected(&mut self) {
@@ -456,6 +491,66 @@ pub mod tests {
             created_at: Utc::now() - TimeDelta::minutes(minutes_ago),
             ..run(workflow, 0)
         }
+    }
+
+    fn refresh_with(app: &mut App, snapshot: Snapshot) {
+        let (answers, results) = std::sync::mpsc::channel();
+        app.results = results;
+        answers.send(Ok(snapshot)).unwrap();
+        app.tick();
+    }
+
+    #[test]
+    fn the_selection_follows_its_run_across_a_refresh() {
+        let coreutils = || Target::Repo("uutils/coreutils".into());
+        let queued = vec![recent_run(1, "CICD", 30), recent_run(2, "Docs", 20)];
+        let mut app = app_with(coreutils(), Ok(snapshot_of(queued, vec![])));
+        app.select_pane(Pane::Queued);
+        app.select_edge(true);
+        assert_eq!(app.selected_run().unwrap().id, 2);
+
+        // An older run shows up above it.
+        let queued = vec![
+            recent_run(3, "Fuzzing", 90),
+            recent_run(1, "CICD", 30),
+            recent_run(2, "Docs", 20),
+        ];
+        refresh_with(&mut app, snapshot_of(queued, vec![]));
+        assert_eq!(app.selected_run().unwrap().id, 2);
+
+        // It left the queue: the highlight stays within the list.
+        refresh_with(
+            &mut app,
+            snapshot_of(vec![recent_run(1, "CICD", 30)], vec![]),
+        );
+        assert_eq!(app.selected_run().unwrap().id, 1);
+
+        refresh_with(&mut app, snapshot_of(vec![], vec![]));
+        assert!(app.selected_run().is_none());
+    }
+
+    #[test]
+    fn the_selection_follows_its_workflow_across_a_refresh() {
+        let queued = vec![
+            recent_run(1, "CICD", 3),
+            recent_run(2, "CICD", 2),
+            recent_run(3, "Docs", 1),
+        ];
+        let mut app = app_with(
+            Target::Repo("uutils/coreutils".into()),
+            Ok(snapshot_of(queued, vec![])),
+        );
+        app.select_edge(true);
+        assert_eq!(app.workflow_stats()[app.selected].name, "Docs");
+
+        let queued = vec![
+            recent_run(1, "CICD", 3),
+            recent_run(3, "Docs", 1),
+            recent_run(4, "Docs", 1),
+        ];
+        refresh_with(&mut app, snapshot_of(queued, vec![]));
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.workflow_stats()[app.selected].name, "Docs");
     }
 
     fn run(workflow: &str, minutes_ago: i64) -> Run {

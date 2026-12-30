@@ -265,11 +265,7 @@ fn draw_workflows(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
-    let runs = if app.pane == Pane::Queued {
-        app.queued_by_age()
-    } else {
-        app.running_by_age()
-    };
+    let runs = app.pane_runs();
     let with_repo = app.target.is_owner();
     let rows: Vec<Row> = runs
         .iter()

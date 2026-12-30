@@ -68,6 +68,8 @@ impl Pending {
     }
 }
 
+type SnapshotSender = Sender<Result<Snapshot, String>>;
+
 pub struct App {
     pub target: Target,
     pub interval: Duration,
@@ -89,8 +91,7 @@ pub struct App {
 
 impl App {
     pub fn new(target: Target, interval: Duration) -> Self {
-        let (requests, jobs) = channel::<Target>();
-        let (answers, results) = channel::<Result<Snapshot, String>>();
+        let (mut app, jobs, answers) = Self::idle(target, interval);
 
         thread::spawn(move || {
             while let Ok(target) = jobs.recv() {
@@ -101,9 +102,18 @@ impl App {
             }
         });
 
+        app.refresh();
+        app
+    }
+
+    /// An app that fetches nothing by itself, with the two ends its refresh
+    /// worker needs: where the requests arrive, and where the snapshots go.
+    fn idle(target: Target, interval: Duration) -> (Self, Receiver<Target>, SnapshotSender) {
+        let (requests, jobs) = channel::<Target>();
+        let (answers, results) = channel::<Result<Snapshot, String>>();
         let (kills_done, kills) = channel::<Result<String, String>>();
 
-        let mut app = Self {
+        let app = Self {
             target,
             interval,
             snapshot: None,
@@ -121,8 +131,7 @@ impl App {
             kills,
             kills_done,
         };
-        app.refresh();
-        app
+        (app, jobs, answers)
     }
 
     pub fn refresh(&mut self) {
@@ -411,10 +420,43 @@ pub fn age_of(created_at: DateTime<Utc>) -> TimeDelta {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Pane, Pending, format_age, workflow_stats};
-    use crate::github::Run;
-    use chrono::{DateTime, TimeDelta, Utc};
+pub mod tests {
+    use std::time::Duration;
+
+    use super::{App, Pane, Pending, format_age, workflow_stats};
+    use crate::github::{Run, Snapshot, Target};
+    use chrono::{DateTime, Local, TimeDelta, Utc};
+
+    /// An app showing `result`, that never talks to GitHub.
+    pub fn app_with(target: Target, result: Result<Snapshot, String>) -> App {
+        let (mut app, _jobs, answers) = App::idle(target, Duration::from_hours(1));
+        answers.send(result).unwrap();
+        app.tick();
+        app
+    }
+
+    pub fn snapshot_of(queued: Vec<Run>, in_progress: Vec<Run>) -> Snapshot {
+        Snapshot {
+            fetched_at: Local::now(),
+            queued_total: queued.len() as u64,
+            in_progress_total: in_progress.len() as u64,
+            queued,
+            in_progress,
+            runners: Vec::new(),
+            queued_truncated: false,
+            repos: 1,
+            failures: Vec::new(),
+        }
+    }
+
+    /// A run of `workflow` triggered `minutes_ago` before the actual time.
+    pub fn recent_run(id: u64, workflow: &str, minutes_ago: i64) -> Run {
+        Run {
+            id,
+            created_at: Utc::now() - TimeDelta::minutes(minutes_ago),
+            ..run(workflow, 0)
+        }
+    }
 
     fn run(workflow: &str, minutes_ago: i64) -> Run {
         let created_at: DateTime<Utc> =

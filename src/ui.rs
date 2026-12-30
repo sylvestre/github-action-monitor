@@ -10,20 +10,25 @@ use ratatui::widgets::{
 
 use crate::app::{App, Pane, age_of, format_age};
 
+/// Longest message shown in the header, in lines.
+const MAX_MESSAGE_LINES: usize = 3;
+
 const PANES: [Pane; 3] = [Pane::Workflows, Pane::Queued, Pane::Running];
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    let summary = summary_lines(app, frame.area().width.saturating_sub(2));
+    let summary_height = u16::try_from(summary.len() + 2).unwrap_or(u16::MAX);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(summary_height),
             Constraint::Length(5),
             Constraint::Min(6),
             Constraint::Length(1),
         ])
         .split(frame.area());
 
-    draw_summary(frame, app, chunks[0]);
+    draw_summary(frame, app, summary, chunks[0]);
     draw_history(frame, app, chunks[1]);
     draw_main(frame, app, chunks[2]);
     draw_footer(frame, app, chunks[3]);
@@ -76,7 +81,23 @@ fn draw_confirmation(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
+/// Cuts a message into lines of `width` characters. The header grows by as many
+/// lines, so it has to be exact.
+fn message_lines(message: &str, width: u16, color: Color) -> Vec<Line<'static>> {
+    let width = usize::from(width).max(1);
+    let words: Vec<&str> = message.split_whitespace().collect();
+    let mut text: Vec<char> = words.join(" ").chars().collect();
+    if text.len() > width * MAX_MESSAGE_LINES {
+        text.truncate(width * MAX_MESSAGE_LINES - 1);
+        text.push('\u{2026}');
+    }
+    text.chunks(width)
+        .map(|line| Line::styled(line.iter().collect::<String>(), color))
+        .collect()
+}
+
+/// The content of the header: the counters, then what went wrong if anything did.
+fn summary_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut spans = vec![
         Span::styled(
             app.target.to_string(),
@@ -128,22 +149,20 @@ fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(snapshot) = &app.snapshot
         && !snapshot.failures.is_empty()
     {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} repo(s) unreadable: {}",
-                snapshot.failures.len(),
-                snapshot.failures.join("; ")
-            ),
-            Style::default().fg(Color::Yellow),
-        )));
+        let message = format!(
+            "{} repo(s) unreadable: {}",
+            snapshot.failures.len(),
+            snapshot.failures.join("; ")
+        );
+        lines.extend(message_lines(&message, width, Color::Yellow));
     }
     if let Some(error) = &app.error {
-        lines.push(Line::from(Span::styled(
-            error.clone(),
-            Style::default().fg(Color::Red),
-        )));
+        lines.extend(message_lines(error, width, Color::Red));
     }
+    lines
+}
 
+fn draw_summary(frame: &mut Frame, app: &App, lines: Vec<Line>, area: Rect) {
     let title = if app.loading {
         " GitHub Actions queue (refreshing) "
     } else if app.paused {
@@ -336,4 +355,85 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             .alignment(Alignment::Left),
         area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::draw;
+    use crate::app::App;
+    use crate::app::tests::{app_with, recent_run, snapshot_of};
+    use crate::github::Target;
+
+    fn repo() -> Target {
+        Target::Repo("uutils/coreutils".into())
+    }
+
+    /// The screen as text, one line per row.
+    fn render(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
+            .collect::<Vec<String>>()
+            .join("\n")
+    }
+
+    #[track_caller]
+    fn assert_shows(screen: &str, expected: &[&str]) {
+        for text in expected {
+            assert!(screen.contains(text), "{text:?} is missing from\n{screen}");
+        }
+    }
+
+    #[test]
+    fn a_failed_refresh_is_visible() {
+        let app = app_with(repo(), Err("failed to run `gh`\nis it installed?".into()));
+        let screen = render(&app, 100, 24);
+        assert_shows(
+            &screen,
+            &["uutils/coreutils", "failed to run `gh` is it installed?"],
+        );
+    }
+
+    #[test]
+    fn a_long_error_is_wrapped_then_cut() {
+        let app = app_with(repo(), Err(format!("start {} end", "x".repeat(60))));
+        assert_shows(&render(&app, 40, 24), &["start xxx", "x end", "Workflows"]);
+
+        let app = app_with(repo(), Err(format!("start {} end", "x".repeat(500))));
+        let screen = render(&app, 40, 24);
+        assert_shows(&screen, &["start xxx", "x\u{2026}", "Workflows"]);
+        assert!(!screen.contains(" end"));
+    }
+
+    #[test]
+    fn unreadable_repositories_are_listed_in_the_header() {
+        let mut snapshot = snapshot_of(vec![recent_run(1, "CICD", 5)], vec![]);
+        snapshot.repos = 2;
+        snapshot.failures = vec!["uutils/secret: Not Found".into()];
+        let app = app_with(Target::Owner("uutils".into()), Ok(snapshot));
+        assert_shows(
+            &render(&app, 120, 24),
+            &[
+                "uutils/*",
+                "2 repos",
+                "1 repo(s) unreadable: uutils/secret: Not Found",
+                "coreutils / CICD",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_tiny_terminal_does_not_panic() {
+        let app = app_with(repo(), Err("some error".into()));
+        for (width, height) in [(1, 1), (2, 3), (10, 5)] {
+            render(&app, width, height);
+        }
+    }
 }

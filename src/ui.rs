@@ -1,5 +1,6 @@
 //! Rendering of the dashboard.
 
+use chrono::Utc;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -8,7 +9,7 @@ use ratatui::widgets::{
     Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 
-use crate::app::{App, Pane, age_of, format_age};
+use crate::app::{App, Pane, format_age};
 
 /// Longest message shown in the header, in lines.
 const MAX_MESSAGE_LINES: usize = 3;
@@ -266,12 +267,13 @@ fn draw_workflows(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
     let runs = app.pane_runs();
+    let now = Utc::now();
     let with_repo = app.target.is_owner();
     let rows: Vec<Row> = runs
         .iter()
         .map(|run| {
             let mut cells = vec![
-                Cell::from(format_age(age_of(run.created_at)))
+                Cell::from(format_age(run.waiting_for(now)))
                     .style(Style::default().fg(Color::Yellow)),
             ];
             if with_repo {

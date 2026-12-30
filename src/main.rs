@@ -7,6 +7,7 @@ mod ui;
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::Utc;
 use clap::Parser;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -70,8 +71,8 @@ fn print_once(target: &Target) -> Result<()> {
     }
     println!("queued      {}", snapshot.queued_total);
     println!("in progress {}", snapshot.in_progress_total);
-    if let Some(oldest) = snapshot.queued.iter().map(|run| run.created_at).min() {
-        println!("oldest wait {}", format_age(app::age_of(oldest)));
+    if let Some(oldest) = snapshot.queued.iter().map(github::Run::since).min() {
+        println!("oldest wait {}", format_age(Utc::now() - oldest));
     }
     for failure in &snapshot.failures {
         eprintln!("warning: {failure}");

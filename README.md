@@ -79,6 +79,9 @@ sampled (up to 400 queued runs for a single repository, 100 per repository in
 organisation mode) to keep the refresh cheap; the pane title says so when the list
 is truncated.
 
+Waiting times are counted from the latest attempt, so re-running an old run does not
+make it look stuck.
+
 ## License
 
 MIT - see [LICENSE](LICENSE). Copyright (c) 2026 Sylvestre Ledru.

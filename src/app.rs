@@ -208,7 +208,7 @@ impl App {
             .iter()
             .flat_map(|snapshot| &snapshot.queued)
             .collect();
-        runs.sort_by_key(|run| run.created_at);
+        runs.sort_by_key(|run| run.since());
         runs
     }
 
@@ -218,7 +218,7 @@ impl App {
             .iter()
             .flat_map(|snapshot| &snapshot.in_progress)
             .collect();
-        runs.sort_by_key(|run| run.created_at);
+        runs.sort_by_key(|run| run.since());
         runs
     }
 
@@ -450,10 +450,6 @@ pub fn format_age(delta: TimeDelta) -> String {
     }
 }
 
-pub fn age_of(created_at: DateTime<Utc>) -> TimeDelta {
-    Utc::now() - created_at
-}
-
 #[cfg(test)]
 pub mod tests {
     use std::time::Duration;
@@ -564,6 +560,7 @@ pub mod tests {
             event: None,
             html_url: String::new(),
             created_at,
+            started_at: None,
             repo: "uutils/coreutils".to_owned(),
         }
     }

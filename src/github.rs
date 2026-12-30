@@ -53,6 +53,9 @@ pub struct Run {
     pub event: Option<String>,
     pub html_url: String,
     pub created_at: DateTime<Utc>,
+    /// Start of the latest attempt: later than `created_at` for a re-run.
+    #[serde(rename = "run_started_at")]
+    pub started_at: Option<DateTime<Utc>>,
     /// The repository the run belongs to; filled in from the query, not the payload.
     #[serde(skip)]
     pub repo: String,
@@ -93,8 +96,13 @@ impl Run {
         }
     }
 
+    /// When the current attempt was triggered.
+    pub fn since(&self) -> DateTime<Utc> {
+        self.started_at.unwrap_or(self.created_at)
+    }
+
     pub fn waiting_for(&self, now: DateTime<Utc>) -> chrono::TimeDelta {
-        now - self.created_at
+        now - self.since()
     }
 }
 
@@ -341,4 +349,35 @@ pub fn cancel_run(repo: &str, id: u64, force: bool) -> Result<()> {
         &format!("repos/{repo}/actions/runs/{id}/{endpoint}"),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+
+    use super::Run;
+
+    /// Run number `id`, created `id` seconds after the epoch.
+    fn run(id: u64) -> Run {
+        let created_at = DateTime::from_timestamp(i64::try_from(id).unwrap(), 0).unwrap();
+        Run {
+            id,
+            name: None,
+            display_title: None,
+            head_branch: None,
+            event: None,
+            html_url: String::new(),
+            created_at,
+            started_at: None,
+            repo: "uutils/coreutils".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_rerun_waits_since_its_latest_attempt() {
+        let mut rerun = run(10);
+        assert_eq!(rerun.since(), rerun.created_at);
+        rerun.started_at = DateTime::from_timestamp(500, 0);
+        assert_eq!(rerun.since().timestamp(), 500);
+    }
 }

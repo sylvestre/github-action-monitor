@@ -1,6 +1,6 @@
 //! Application state: what we display and how it is refreshed.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::github::{
-    Run, Snapshot, Target, cancel_run, delete_ghost_run, is_ghost_error, snapshot,
+    Run, Snapshot, Target, cancel_run, count_jobs, delete_stuck_run, is_stuck_error, snapshot,
 };
 
 /// Number of samples kept for the queue-size sparkline.
@@ -66,9 +66,11 @@ const MIN_GHOST_AGE: TimeDelta = TimeDelta::days(1);
 pub enum Action {
     Cancel,
     ForceCancel,
-    /// Removes a run stuck in the queue without any job, which GitHub refuses to
-    /// cancel.
-    Delete,
+    /// Removes a run stuck in the queue, which GitHub refuses to cancel, along
+    /// with the logs of its `jobs`.
+    Delete {
+        jobs: u64,
+    },
 }
 
 impl Action {
@@ -76,17 +78,36 @@ impl Action {
         match self {
             Self::Cancel => "cancel",
             Self::ForceCancel => "force-cancel",
-            Self::Delete => "permanently delete",
+            Self::Delete { .. } => "permanently delete",
         }
     }
 
-    fn apply(self, repo: &str, id: u64) -> anyhow::Result<()> {
-        match self {
+    fn apply(self, repo: &str, id: u64) -> Result<(), Failure> {
+        let result = match self {
             Self::Cancel => cancel_run(repo, id, false),
             Self::ForceCancel => cancel_run(repo, id, true),
-            Self::Delete => delete_ghost_run(repo, id),
-        }
+            Self::Delete { jobs } => delete_stuck_run(repo, id, jobs),
+        };
+        result.map_err(|error| {
+            if !is_stuck_error(&error) {
+                return Failure::Other(format!("{error:#}"));
+            }
+            // Only a refused force-cancel proves that nothing else is left to try.
+            let jobs = (self == Self::ForceCancel)
+                .then(|| count_jobs(repo, id).ok())
+                .flatten();
+            Failure::Stuck { jobs }
+        })
     }
+}
+
+/// Why an action failed on a run.
+enum Failure {
+    /// GitHub will never cancel it. `jobs` is set when it can be deleted with them.
+    Stuck {
+        jobs: Option<u64>,
+    },
+    Other(String),
 }
 
 /// How a confirmed action ended.
@@ -94,6 +115,8 @@ struct Outcome {
     message: String,
     /// Runs that no longer exist, to drop without waiting for a refresh.
     deleted: Vec<(String, u64)>,
+    /// Runs that even a force-cancel cannot stop, with their number of jobs.
+    stuck: Vec<((String, u64), u64)>,
     /// False when nothing was changed on GitHub.
     refresh: bool,
 }
@@ -110,6 +133,9 @@ pub struct Pending {
 impl Pending {
     pub fn question(&self) -> String {
         let verb = self.action.verb();
+        if let Action::Delete { jobs: jobs @ 1.. } = self.action {
+            return format!("{verb} {} and the logs of its {jobs} job(s)?", self.label);
+        }
         match self.runs.len() {
             1 => format!("{verb} {}?", self.label),
             count => format!("{verb} {count} runs of {}?", self.label),
@@ -134,6 +160,8 @@ pub struct App {
     last_refresh: Instant,
     results: Receiver<Result<Snapshot, String>>,
     requests: Sender<Target>,
+    /// Runs GitHub refused to force-cancel, with their number of jobs.
+    stuck: HashMap<(String, u64), u64>,
     kills: Receiver<Outcome>,
     kills_done: Sender<Outcome>,
 }
@@ -177,6 +205,7 @@ impl App {
             last_refresh: Instant::now(),
             results,
             requests,
+            stuck: HashMap::new(),
             kills,
             kills_done,
         };
@@ -217,6 +246,7 @@ impl App {
         while let Ok(outcome) = self.kills.try_recv() {
             self.status = Some(outcome.message);
             self.forget(&outcome.deleted);
+            self.stuck.extend(outcome.stuck);
             if outcome.refresh {
                 self.refresh();
             }
@@ -402,7 +432,9 @@ impl App {
             return;
         };
         if run.waiting_for(Utc::now()) >= MIN_GHOST_AGE {
-            self.request_kill(Action::Delete);
+            let key = (run.repo.clone(), run.id);
+            let jobs = self.stuck.get(&key).copied().unwrap_or(0);
+            self.request_kill(Action::Delete { jobs });
         } else {
             self.status = Some("only runs queued for over a day can be deleted".into());
         }
@@ -460,26 +492,30 @@ impl App {
 }
 
 /// Sums up what happened to each run of `kill`, `results` being in the same order.
-fn outcome(kill: Pending, results: Vec<anyhow::Result<()>>) -> Outcome {
+fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
     let total = kill.runs.len();
     let verb = kill.action.verb();
     let mut done = Vec::new();
     let mut failures = Vec::new();
-    let mut ghosts = 0;
+    let mut stuck = Vec::new();
+    let mut stuck_count = 0;
 
     for ((repo, id), result) in kill.runs.into_iter().zip(results) {
         match result {
             Ok(()) => done.push((repo, id)),
-            Err(error) if is_ghost_error(&error) => ghosts += 1,
-            Err(error) => failures.push(format!("{repo}#{id}: {error:#}")),
+            Err(Failure::Stuck { jobs }) => {
+                stuck_count += 1;
+                stuck.extend(jobs.map(|jobs| ((repo, id), jobs)));
+            }
+            Err(Failure::Other(error)) => failures.push(format!("{repo}#{id}: {error}")),
         }
     }
 
     // The hint comes first, the footer may be too short for the rest.
     let mut parts = Vec::new();
-    if ghosts > 0 {
+    if stuck_count > 0 {
         parts.push(format!(
-            "{ghosts} run(s) without any job cannot be cancelled: delete with D in the Queued pane"
+            "{stuck_count} stuck run(s) GitHub refuses to cancel: delete with D in the Queued pane"
         ));
     }
     if !failures.is_empty() {
@@ -496,7 +532,8 @@ fn outcome(kill: Pending, results: Vec<anyhow::Result<()>>) -> Outcome {
     Outcome {
         message: parts.join("; "),
         refresh: !done.is_empty(),
-        deleted: if kill.action == Action::Delete {
+        stuck,
+        deleted: if matches!(kill.action, Action::Delete { .. }) {
             done
         } else {
             Vec::new()
@@ -571,7 +608,9 @@ pub fn format_oldest(age: TimeDelta, known: bool) -> String {
 pub mod tests {
     use std::time::Duration;
 
-    use super::{Action, App, Pane, Pending, format_age, format_oldest, outcome, workflow_stats};
+    use super::{
+        Action, App, Failure, Pane, Pending, format_age, format_oldest, outcome, workflow_stats,
+    };
     use crate::github::{Run, Snapshot, Target};
     use chrono::{DateTime, Local, TimeDelta, Utc};
 
@@ -682,7 +721,7 @@ pub mod tests {
         ]);
         app.request_delete();
         let pending = app.pending.take().unwrap();
-        assert_eq!(pending.action, Action::Delete);
+        assert_eq!(pending.action, Action::Delete { jobs: 0 });
         assert_eq!(pending.runs, [("uutils/coreutils".to_owned(), 1)]);
         assert_eq!(pending.question(), "permanently delete GnuComment on -?");
 
@@ -695,6 +734,19 @@ pub mod tests {
         app.select_pane(Pane::Workflows);
         app.request_delete();
         assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn deleting_a_run_with_jobs_mentions_their_logs() {
+        let mut app = queue(vec![recent_run(1, "Code Quality", 60 * 24 * 55)]);
+        app.stuck.insert(("uutils/coreutils".to_owned(), 1), 10);
+        app.request_delete();
+        let pending = app.pending.take().unwrap();
+        assert_eq!(pending.action, Action::Delete { jobs: 10 });
+        assert_eq!(
+            pending.question(),
+            "permanently delete Code Quality on - and the logs of its 10 job(s)?"
+        );
     }
 
     #[test]
@@ -712,23 +764,27 @@ pub mod tests {
             label: "CICD".into(),
             action,
         };
-        let stuck = || {
-            Err(anyhow::anyhow!(
-                "run that has not been queued yet. (HTTP 409)"
-            ))
-        };
+        let stuck = |jobs| Err(Failure::Stuck { jobs });
 
-        let result = outcome(kill(Action::ForceCancel), vec![stuck(), stuck()]);
-        assert!(result.message.starts_with("2 run(s) without any job"));
+        let result = outcome(
+            kill(Action::ForceCancel),
+            vec![stuck(Some(0)), stuck(Some(10))],
+        );
+        assert_eq!(
+            result.stuck,
+            [(("a/b".to_owned(), 1), 0), (("a/b".to_owned(), 2), 10)]
+        );
+        assert!(result.message.starts_with("2 stuck run(s)"));
         assert!(!result.refresh);
 
-        let result = outcome(kill(Action::Cancel), vec![Ok(()), stuck()]);
+        let result = outcome(kill(Action::Cancel), vec![Ok(()), stuck(None)]);
+        assert_eq!(result.stuck.len(), 0);
         assert!(result.message.contains("delete with D"));
         assert!(result.refresh && result.deleted.is_empty());
 
         let result = outcome(
-            kill(Action::Delete),
-            vec![Ok(()), Err(anyhow::anyhow!("it has 3 job(s)"))],
+            kill(Action::Delete { jobs: 0 }),
+            vec![Ok(()), Err(Failure::Other("it has 3 job(s)".into()))],
         );
         assert_eq!(result.deleted, [("a/b".to_owned(), 1)]);
         assert!(

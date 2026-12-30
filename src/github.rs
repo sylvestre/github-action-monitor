@@ -131,6 +131,11 @@ struct RunsResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct RunStatus {
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct JobsResponse {
     total_count: u64,
 }
@@ -428,23 +433,41 @@ pub fn cancel_run(repo: &str, id: u64, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// True when a cancellation failed because the run only looks queued: GitHub
-/// never created its jobs, so there is nothing to cancel and it stays forever.
-pub fn is_ghost_error(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("has not been queued yet")
+/// True when GitHub refused to cancel a run because of its own inconsistent state,
+/// which leaves it in the queue forever: either its jobs were never created, or
+/// the run went back to queued while they were running.
+pub fn is_stuck_error(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    [
+        "Cannot cancel a workflow run that has not been queued yet",
+        "Cannot cancel a workflow run that is not in progress",
+    ]
+    .iter()
+    .any(|reason| message.contains(reason))
 }
 
-/// Deletes a run that cannot be cancelled. Refuses when it has jobs, as their
-/// logs would be lost.
-pub fn delete_ghost_run(repo: &str, id: u64) -> Result<()> {
-    let run = format!("repos/{repo}/actions/runs/{id}");
-    let path = format!("{run}/jobs?filter=all&per_page=1");
+/// Number of jobs of a run, over all of its attempts.
+pub fn count_jobs(repo: &str, id: u64) -> Result<u64> {
+    let path = format!("repos/{repo}/actions/runs/{id}/jobs?filter=all&per_page=1");
     let jobs: JobsResponse = serde_json::from_slice(&gh_api(&path)?)
         .with_context(|| format!("unexpected JSON from {path}"))?;
-    if jobs.total_count > 0 {
-        bail!("it has {} job(s), use K instead", jobs.total_count);
+    Ok(jobs.total_count)
+}
+
+/// Deletes a run that cannot be cancelled. The logs of its jobs are lost, so it
+/// refuses when there are more than the `known_jobs` the user was told about.
+pub fn delete_stuck_run(repo: &str, id: u64, known_jobs: u64) -> Result<()> {
+    let path = format!("repos/{repo}/actions/runs/{id}");
+    let run: RunStatus = serde_json::from_slice(&gh_api(&path)?)
+        .with_context(|| format!("unexpected JSON from {path}"))?;
+    if run.status != "queued" {
+        bail!("it is not queued any more ({})", run.status);
     }
-    gh_api_method("DELETE", &run)?;
+    let jobs = count_jobs(repo, id)?;
+    if jobs > known_jobs {
+        bail!("it has {jobs} job(s), try K first");
+    }
+    gh_api_method("DELETE", &path)?;
     Ok(())
 }
 
@@ -454,7 +477,7 @@ mod tests {
 
     use chrono::{DateTime, Utc};
 
-    use super::{PAGE_SIZE, Run, RunsResponse, Sample, collect, is_ghost_error};
+    use super::{PAGE_SIZE, Run, RunsResponse, Sample, collect, is_stuck_error};
 
     /// Run number `id`, created `id` seconds after the epoch.
     fn run(id: u64) -> Run {
@@ -548,13 +571,15 @@ mod tests {
     }
 
     #[test]
-    fn a_run_without_jobs_is_recognised_from_the_cancel_error() {
-        assert!(is_ghost_error(&anyhow::anyhow!(
-            "gh api x failed: gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)"
-        )));
-        assert!(!is_ghost_error(&anyhow::anyhow!(
-            "gh: Not Found (HTTP 404)"
-        )));
+    fn stuck_runs_are_recognised_from_the_cancel_error() {
+        for (reason, stuck) in [
+            ("that has not been queued yet", true),
+            ("that is not in progress", true),
+            ("that is completed", false),
+        ] {
+            let error = anyhow::anyhow!("gh: Cannot cancel a workflow run {reason}. (HTTP 409)");
+            assert_eq!(is_stuck_error(&error), stuck, "{reason}");
+        }
     }
 
     #[test]

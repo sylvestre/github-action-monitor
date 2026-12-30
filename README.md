@@ -53,10 +53,11 @@ cargo run --release -- --once                        # plain text summary, no TU
 
 Nothing is ever cancelled or deleted without a confirmation prompt.
 
-GitHub sometimes lists a run as queued although it never created any job for it.
-Such a run stays there forever and cannot be cancelled ("Cannot cancel a workflow
-run that has not been queued yet"), only deleted. `D` refuses to delete a run that
-has jobs, or that was queued less than a day ago.
+GitHub sometimes keeps a run in the queue forever and refuses to cancel it, because
+its jobs were never created or because its state is inconsistent. Such a run can only
+be deleted, with `D`, which refuses the runs queued for less than a day. When the run
+has jobs, try `K` first: `D` accepts it only once GitHub refused the force-cancel, as
+the logs of these jobs are deleted too.
 
 ## Repository or organisation
 

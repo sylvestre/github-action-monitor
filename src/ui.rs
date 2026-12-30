@@ -363,9 +363,9 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::draw;
-    use crate::app::App;
     use crate::app::tests::{app_with, recent_run, snapshot_of};
-    use crate::github::Target;
+    use crate::app::{App, Pane};
+    use crate::github::{Runner, Target};
 
     fn repo() -> Target {
         Target::Repo("uutils/coreutils".into())
@@ -427,6 +427,62 @@ mod tests {
                 "coreutils / CICD",
             ],
         );
+    }
+
+    #[test]
+    fn the_summary_counts_runs_and_runners() {
+        let mut snapshot = snapshot_of(
+            vec![recent_run(1, "CICD", 185), recent_run(2, "Docs", 5)],
+            vec![recent_run(3, "CICD", 1)],
+        );
+        snapshot.runners = [("online", true), ("online", false), ("offline", false)]
+            .map(|(status, busy)| Runner {
+                status: status.into(),
+                busy,
+            })
+            .into();
+        let app = app_with(repo(), Ok(snapshot));
+        assert_shows(
+            &render(&app, 140, 24),
+            &[
+                "queued 2",
+                "running 1",
+                "oldest wait 3h 05m",
+                "self-hosted 1/2 busy (3 registered)",
+                "2 workflows",
+            ],
+        );
+    }
+
+    #[test]
+    fn the_queued_pane_lists_the_oldest_run_first() {
+        let mut run = recent_run(1, "Docs", 5);
+        run.head_branch = Some("topic".into());
+        run.display_title = Some("Fix the manual".into());
+        let mut snapshot = snapshot_of(vec![run, recent_run(2, "CICD", 90)], vec![]);
+        snapshot.queued_truncated = true;
+        let mut app = app_with(repo(), Ok(snapshot));
+        app.select_pane(Pane::Queued);
+
+        let screen = render(&app, 120, 24);
+        assert_shows(&screen, &["1h 30m", "topic", "Fix the manual", "sampled"]);
+        assert!(screen.find("CICD") < screen.find("Docs"));
+    }
+
+    #[test]
+    fn a_cancellation_is_confirmed_in_a_modal() {
+        let snapshot = snapshot_of(
+            vec![recent_run(1, "CICD", 5), recent_run(2, "CICD", 5)],
+            vec![],
+        );
+        let mut app = app_with(repo(), Ok(snapshot));
+        app.request_kill(true);
+        assert_shows(
+            &render(&app, 100, 24),
+            &["force-cancel 2 runs of CICD?", "y / enter confirm"],
+        );
+        app.dismiss_kill();
+        assert_shows(&render(&app, 100, 24), &["nothing was killed"]);
     }
 
     #[test]

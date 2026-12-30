@@ -446,6 +446,11 @@ pub fn is_stuck_error(error: &anyhow::Error) -> bool {
     .any(|reason| message.contains(reason))
 }
 
+/// True when GitHub refused to delete a run, without giving any reason.
+pub fn is_undeletable_error(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("Could not delete the workflow run")
+}
+
 /// Number of jobs of a run, over all of its attempts.
 pub fn count_jobs(repo: &str, id: u64) -> Result<u64> {
     let path = format!("repos/{repo}/actions/runs/{id}/jobs?filter=all&per_page=1");

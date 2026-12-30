@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::github::{
-    Run, Snapshot, Target, cancel_run, count_jobs, delete_stuck_run, is_stuck_error, snapshot,
+    Run, Snapshot, Target, cancel_run, count_jobs, delete_stuck_run, is_stuck_error,
+    is_undeletable_error, snapshot,
 };
 
 /// Number of samples kept for the queue-size sparkline.
@@ -89,6 +90,9 @@ impl Action {
             Self::Delete { jobs } => delete_stuck_run(repo, id, jobs),
         };
         result.map_err(|error| {
+            if is_undeletable_error(&error) {
+                return Failure::Undeletable;
+            }
             if !is_stuck_error(&error) {
                 return Failure::Other(format!("{error:#}"));
             }
@@ -107,6 +111,8 @@ enum Failure {
     Stuck {
         jobs: Option<u64>,
     },
+    /// GitHub refuses to delete it too.
+    Undeletable,
     Other(String),
 }
 
@@ -499,6 +505,7 @@ fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
     let mut failures = Vec::new();
     let mut stuck = Vec::new();
     let mut stuck_count = 0;
+    let mut undeletable = 0;
 
     for ((repo, id), result) in kill.runs.into_iter().zip(results) {
         match result {
@@ -507,6 +514,7 @@ fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
                 stuck_count += 1;
                 stuck.extend(jobs.map(|jobs| ((repo, id), jobs)));
             }
+            Err(Failure::Undeletable) => undeletable += 1,
             Err(Failure::Other(error)) => failures.push(format!("{repo}#{id}: {error}")),
         }
     }
@@ -517,6 +525,9 @@ fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
         parts.push(format!(
             "{stuck_count} stuck run(s) GitHub refuses to cancel: delete with D in the Queued pane"
         ));
+    }
+    if undeletable > 0 {
+        parts.push("GitHub refuses to delete this run: contact its support".into());
     }
     if !failures.is_empty() {
         parts.push(format!(
@@ -787,6 +798,12 @@ pub mod tests {
             vec![Ok(()), Err(Failure::Other("it has 3 job(s)".into()))],
         );
         assert_eq!(result.deleted, [("a/b".to_owned(), 1)]);
+        let refused = outcome(
+            kill(Action::Delete { jobs: 0 }),
+            vec![Err(Failure::Undeletable)],
+        );
+        assert!(refused.message.contains("contact its support"));
+        assert!(!refused.refresh);
         assert!(
             result
                 .message

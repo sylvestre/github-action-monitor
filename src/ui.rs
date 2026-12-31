@@ -234,8 +234,27 @@ fn table_state(app: &App) -> TableState {
     TableState::default().with_selected(Some(app.selected))
 }
 
+/// Rows selected with shift stand out from the others.
+fn mark(row: Row<'_>, marked: bool) -> Row<'_> {
+    if marked {
+        row.style(Style::default().bg(Color::Blue))
+    } else {
+        row
+    }
+}
+
+/// Reminds in the title of a table that several rows are selected.
+fn selection_hint(marked: usize) -> String {
+    if marked == 0 {
+        String::new()
+    } else {
+        format!("- {marked} selected, esc clears ")
+    }
+}
+
 fn draw_workflows(frame: &mut Frame, app: &App, area: Rect) {
     let stats = app.workflow_stats();
+    let marked = app.marked_rows();
     let busiest = stats
         .iter()
         .map(|stat| stat.queued + stat.running)
@@ -248,15 +267,17 @@ fn draw_workflows(frame: &mut Frame, app: &App, area: Rect) {
 
     let rows: Vec<Row> = stats
         .iter()
-        .map(|stat| {
+        .enumerate()
+        .map(|(index, stat)| {
             let filled = (stat.queued + stat.running) * bar_width / busiest;
-            Row::new(vec![
+            let cells = vec![
                 Cell::from(stat.name.clone()),
                 Cell::from(stat.queued.to_string()).style(Style::default().fg(Color::Yellow)),
                 Cell::from(stat.running.to_string()).style(Style::default().fg(Color::Green)),
                 Cell::from(format_age(stat.oldest)),
                 Cell::from("\u{2588}".repeat(filled)).style(Style::default().fg(Color::Yellow)),
-            ])
+            ];
+            mark(Row::new(cells), marked.contains(&index))
         })
         .collect();
 
@@ -271,7 +292,11 @@ fn draw_workflows(frame: &mut Frame, app: &App, area: Rect) {
         ],
     )
     .header(header_row(&["workflow", "queued", "running", "oldest", ""]))
-    .block(bordered(&format!(" {} workflows ", stats.len())))
+    .block(bordered(&format!(
+        " {} workflows {}",
+        stats.len(),
+        selection_hint(marked.len())
+    )))
     .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
     frame.render_stateful_widget(table, area, &mut table_state(app));
@@ -279,11 +304,13 @@ fn draw_workflows(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
     let runs = app.pane_runs();
+    let marked = app.marked_rows();
     let now = Utc::now();
     let with_repo = app.target.is_owner();
     let rows: Vec<Row> = runs
         .iter()
-        .map(|run| {
+        .enumerate()
+        .map(|(index, run)| {
             let mut cells = vec![
                 Cell::from(format_age(run.waiting_for(now)))
                     .style(Style::default().fg(Color::Yellow)),
@@ -299,7 +326,7 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
                 Cell::from(run.event().to_owned()).style(Style::default().fg(Color::DarkGray)),
                 Cell::from(run.title().to_owned()),
             ]);
-            Row::new(cells)
+            mark(Row::new(cells), marked.contains(&index))
         })
         .collect();
 
@@ -307,11 +334,13 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
         .snapshot
         .as_ref()
         .is_some_and(|snapshot| app.pane == Pane::Queued && snapshot.queued_truncated);
-    let title = if truncated {
+    let mut title = if truncated {
         format!(" {} runs shown (sampled, oldest first) ", runs.len())
     } else {
         format!(" {} runs, oldest first ", runs.len())
     };
+
+    title.push_str(&selection_hint(marked.len()));
 
     let mut widths = vec![Constraint::Length(10)];
     let mut labels = vec!["waiting"];
@@ -355,7 +384,7 @@ fn bordered(title: &str) -> Block<'static> {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hint = app.status.clone().unwrap_or_else(|| {
         format!(
-            "q quit  r refresh  p {}  tab/1-3 pane  arrows move  enter open  k kill  K force-kill  D delete stuck  H hide  next refresh in {}s",
+            "q quit  r refresh  p {}  tab/1-3 pane  arrows move (+shift: select)  enter open  k kill  K force-kill  D delete stuck  H hide  next refresh in {}s",
             if app.paused { "resume" } else { "pause" },
             app.next_refresh_in().as_secs()
         )
@@ -495,6 +524,21 @@ mod tests {
         let screen = render(&app, 120, 24);
         assert_shows(&screen, &["1h 30m", "topic", "Fix the manual", "sampled"]);
         assert!(screen.find("CICD") < screen.find("Docs"));
+    }
+
+    #[test]
+    fn the_rows_selected_with_shift_are_highlighted() {
+        let runs = (1..=4).map(|id| recent_run(id, "CICD", 5)).collect();
+        let mut app = app_with(repo(), Ok(snapshot_of(runs, vec![])));
+        app.select_pane(Pane::Queued);
+        app.move_selection(2, true);
+        assert_shows(&render(&app, 100, 24), &["first - 3 selected, esc clears"]);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let blue = (0..24).filter(|y| buffer[(3, *y)].bg == ratatui::style::Color::Blue);
+        assert_eq!(blue.count(), 3);
     }
 
     #[test]

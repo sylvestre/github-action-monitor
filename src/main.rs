@@ -126,7 +126,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         return true;
     }
 
+    // With shift, moving selects all the rows on the way.
+    let extend = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
+        KeyCode::Esc if app.clear_marks() => {}
         KeyCode::Char('q') | KeyCode::Esc => return false,
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
         KeyCode::Char('r') => app.refresh(),
@@ -142,12 +145,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('1') => app.select_pane(Pane::Workflows),
         KeyCode::Char('2') => app.select_pane(Pane::Queued),
         KeyCode::Char('3') => app.select_pane(Pane::Running),
-        KeyCode::Down => app.move_selection(1),
-        KeyCode::Up => app.move_selection(-1),
-        KeyCode::PageDown => app.move_selection(10),
-        KeyCode::PageUp => app.move_selection(-10),
-        KeyCode::Home => app.select_edge(false),
-        KeyCode::End => app.select_edge(true),
+        KeyCode::Down => app.move_selection(1, extend),
+        KeyCode::Up => app.move_selection(-1, extend),
+        KeyCode::PageDown => app.move_selection(10, extend),
+        KeyCode::PageUp => app.move_selection(-10, extend),
+        KeyCode::Home => app.select_edge(false, extend),
+        KeyCode::End => app.select_edge(true, extend),
         KeyCode::Enter => app.open_selected(),
         KeyCode::Char('k') | KeyCode::Delete => app.request_kill(Action::Cancel),
         KeyCode::Char('K') => app.request_kill(Action::ForceCancel),

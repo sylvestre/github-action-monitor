@@ -35,9 +35,9 @@ impl Hidden {
         })
     }
 
-    pub fn hide(&mut self, run: &Run) -> Result<()> {
+    pub fn hide(&mut self, hidden: &[Run]) -> Result<()> {
         self.update(|runs| {
-            runs.insert((run.repo.clone(), run.id));
+            runs.extend(hidden.iter().map(|run| (run.repo.clone(), run.id)));
         })
     }
 
@@ -127,8 +127,8 @@ mod tests {
         // No file yet, nor directory.
         let mut hidden = Hidden::load_from(path.clone()).unwrap();
         let mut concurrent = Hidden::load_from(path.clone()).unwrap();
-        hidden.hide(&stuck).unwrap();
-        concurrent.hide(&recent_run(3, "Docs", 1)).unwrap();
+        hidden.hide(std::slice::from_ref(&stuck)).unwrap();
+        concurrent.hide(&[recent_run(3, "Docs", 1)]).unwrap();
 
         let reloaded = Hidden::load_from(path.clone()).unwrap();
         assert_eq!(reloaded.runs.len(), 2);

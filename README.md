@@ -40,11 +40,12 @@ cargo run --release -- --once                        # plain text summary, no TU
 
 | key | action |
 | --- | --- |
-| `q` / `Esc` | quit |
+| `q` / `Esc` | quit (`Esc` first drops a selection of several rows) |
 | `r` | refresh now |
 | `p` | pause / resume auto-refresh |
 | `Tab`, `1`..`3` | switch pane |
 | arrows, `PgUp` / `PgDn`, `Home` / `End` | move the selection |
+| the same keys with `Shift` | select several rows, for `k`, `K`, `D` and `H` to act on all of them |
 | `Enter` | open the selected run in a browser |
 | `k` | cancel the selected run (the whole workflow queue in the Workflows pane) |
 | `K` | force-cancel, for runs GitHub refuses to cancel |
@@ -54,6 +55,10 @@ cargo run --release -- --once                        # plain text summary, no TU
 | `y` / `n` | confirm or dismiss a pending cancellation |
 
 Nothing is ever cancelled or deleted without a confirmation prompt.
+
+A selection of several rows stays on the same runs when the list is refreshed. The
+runs that an action could not handle stay selected too, so that another key can be
+tried on them: `K`, then `D`, then `H`.
 
 GitHub sometimes keeps a run in the queue forever and refuses to cancel it, because
 its jobs were never created or because its state is inconsistent. Such a run can only

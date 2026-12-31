@@ -1,6 +1,6 @@
 //! Application state: what we display and how it is refreshed.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,6 +55,7 @@ pub struct WorkflowStat {
 }
 
 /// What a row stands for, to find it again once a refresh moved it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RowId {
     Workflow(String),
     Run(String, u64),
@@ -70,10 +71,8 @@ pub enum Action {
     Cancel,
     ForceCancel,
     /// Removes a run stuck in the queue, which GitHub refuses to cancel, along
-    /// with the logs of its `jobs`.
-    Delete {
-        jobs: u64,
-    },
+    /// with the logs of its jobs.
+    Delete,
 }
 
 impl Action {
@@ -81,15 +80,16 @@ impl Action {
         match self {
             Self::Cancel => "cancel",
             Self::ForceCancel => "force-cancel",
-            Self::Delete { .. } => "permanently delete",
+            Self::Delete => "permanently delete",
         }
     }
 
-    fn apply(self, repo: &str, id: u64) -> Result<(), Failure> {
+    /// `known_jobs` is the number of jobs the user accepted to delete with the run.
+    fn apply(self, repo: &str, id: u64, known_jobs: u64) -> Result<(), Failure> {
         let result = match self {
             Self::Cancel => cancel_run(repo, id, false),
             Self::ForceCancel => cancel_run(repo, id, true),
-            Self::Delete { jobs } => delete_stuck_run(repo, id, jobs),
+            Self::Delete => delete_stuck_run(repo, id, known_jobs),
         };
         result.map_err(|error| {
             if is_undeletable_error(&error) {
@@ -140,18 +140,28 @@ pub struct Pending {
     pub runs: Vec<(String, u64)>,
     pub label: String,
     pub action: Action,
+    /// For a deletion, how many jobs each run is known to have, if any.
+    jobs: HashMap<(String, u64), u64>,
+    /// Selected runs that are too recent to be deleted.
+    too_recent: usize,
 }
 
 impl Pending {
     pub fn question(&self) -> String {
         let verb = self.action.verb();
-        if let Action::Delete { jobs: jobs @ 1.. } = self.action {
-            return format!("{verb} {} and the logs of its {jobs} job(s)?", self.label);
-        }
-        match self.runs.len() {
-            1 => format!("{verb} {}?", self.label),
-            count => format!("{verb} {count} runs of {}?", self.label),
-        }
+        let what = match self.runs.len() {
+            1 => self.label.clone(),
+            count => format!("{count} runs of {}", self.label),
+        };
+        let logs = match self.jobs.values().sum::<u64>() {
+            0 => String::new(),
+            jobs => format!(" and the logs of {jobs} job(s)"),
+        };
+        let left_out = match self.too_recent {
+            0 => String::new(),
+            count => format!(" ({count} queued for less than a day left out)"),
+        };
+        format!("{verb} {what}{logs}?{left_out}")
     }
 }
 
@@ -166,6 +176,11 @@ pub struct App {
     pub paused: bool,
     pub pane: Pane,
     pub selected: usize,
+    /// The rows selected together with shift, if any. They are remembered by what
+    /// they stand for: a refresh must not bring another run into the selection.
+    marked: HashSet<RowId>,
+    /// Where that selection started.
+    anchor: Option<RowId>,
     pub history: VecDeque<u64>,
     samples: Samples,
     pub status: Option<String>,
@@ -219,6 +234,8 @@ impl App {
             paused: false,
             pane: Pane::Workflows,
             selected: 0,
+            marked: HashSet::new(),
+            anchor: None,
             history: VecDeque::with_capacity(HISTORY_LEN),
             samples: Samples::default(),
             status: None,
@@ -339,13 +356,6 @@ impl App {
         self.queued_by_age().first().map(|run| run.waiting_for(now))
     }
 
-    fn pane_len(&self) -> usize {
-        match self.pane {
-            Pane::Workflows => self.workflow_stats().len(),
-            Pane::Queued | Pane::Running => self.pane_runs().len(),
-        }
-    }
-
     /// Drops deleted runs from the current snapshot.
     fn forget(&mut self, deleted: &[(String, u64)]) {
         let selected = self.selected_row();
@@ -362,59 +372,127 @@ impl App {
         self.reselect(selected);
     }
 
-    fn selected_row(&self) -> Option<RowId> {
+    /// What the rows of the current pane stand for, in display order.
+    fn rows(&self) -> Vec<RowId> {
         if self.pane == Pane::Workflows {
-            let stat = self.workflow_stats().into_iter().nth(self.selected)?;
-            Some(RowId::Workflow(stat.name))
+            self.workflow_stats()
+                .into_iter()
+                .map(|stat| RowId::Workflow(stat.name))
+                .collect()
         } else {
-            let run = self.selected_run()?;
-            Some(RowId::Run(run.repo.clone(), run.id))
+            self.pane_runs()
+                .into_iter()
+                .map(|run| RowId::Run(run.repo.clone(), run.id))
+                .collect()
         }
+    }
+
+    fn selected_row(&self) -> Option<RowId> {
+        self.rows().into_iter().nth(self.selected)
     }
 
     /// Keeps the highlight on the same workflow or run after a refresh, or as
     /// close as possible when that row is gone.
     fn reselect(&mut self, row: Option<RowId>) {
-        let position = match row {
-            Some(RowId::Workflow(name)) => self
-                .workflow_stats()
-                .iter()
-                .position(|stat| stat.name == name),
-            Some(RowId::Run(repo, id)) => self
-                .pane_runs()
-                .iter()
-                .position(|run| run.id == id && run.repo == repo),
-            None => None,
-        };
-        self.selected = position
+        let rows = self.rows();
+        self.selected = row
+            .and_then(|row| rows.iter().position(|other| *other == row))
             .unwrap_or(self.selected)
-            .min(self.pane_len().saturating_sub(1));
+            .min(rows.len().saturating_sub(1));
+
+        if !self.marked.is_empty() {
+            self.marked.retain(|row| rows.contains(row));
+            // The highlight must not end up on a row the next key would not touch.
+            if !rows
+                .get(self.selected)
+                .is_some_and(|row| self.marked.contains(row))
+                && let Some(first) = rows.iter().position(|row| self.marked.contains(row))
+            {
+                self.selected = first;
+            }
+        }
     }
 
     pub fn select_pane(&mut self, pane: Pane) {
         self.pane = pane;
         self.selected = 0;
+        self.clear_marks();
     }
 
-    pub fn move_selection(&mut self, delta: isize) {
-        let len = self.pane_len();
-        if len == 0 {
-            return;
+    /// Back to a single selected row. Returns false if it was already the case.
+    pub fn clear_marks(&mut self) -> bool {
+        self.anchor = None;
+        let had_marks = !self.marked.is_empty();
+        self.marked.clear();
+        had_marks
+    }
+
+    /// Positions of the rows selected with shift.
+    pub fn marked_rows(&self) -> HashSet<usize> {
+        if self.marked.is_empty() {
+            return HashSet::new();
         }
+        self.rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.marked.contains(row))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Moves the highlight by `delta` rows; `extend` selects all the rows on the way.
+    pub fn move_selection(&mut self, delta: isize, extend: bool) {
         let step = delta.unsigned_abs();
-        self.selected = if delta >= 0 {
-            self.selected.saturating_add(step).min(len - 1)
+        let target = if delta >= 0 {
+            self.selected.saturating_add(step)
         } else {
             self.selected.saturating_sub(step)
         };
+        self.go_to(target, extend);
     }
 
-    pub fn select_edge(&mut self, last: bool) {
-        self.selected = if last {
-            self.pane_len().saturating_sub(1)
-        } else {
-            0
-        };
+    pub fn select_edge(&mut self, last: bool, extend: bool) {
+        self.go_to(if last { usize::MAX } else { 0 }, extend);
+    }
+
+    fn go_to(&mut self, target: usize, extend: bool) {
+        let rows = self.rows();
+        if rows.is_empty() {
+            return;
+        }
+        let from = self.selected;
+        self.selected = target.min(rows.len() - 1);
+        if !extend {
+            self.clear_marks();
+            return;
+        }
+
+        let anchor = self
+            .anchor
+            .as_ref()
+            .and_then(|anchor| rows.iter().position(|row| row == anchor))
+            .unwrap_or(from);
+        self.anchor = rows.get(anchor).cloned();
+        let range = anchor.min(self.selected)..=anchor.max(self.selected);
+        self.marked = rows[range].iter().cloned().collect();
+    }
+
+    /// The runs of the current pane to act on: those selected with shift, or else
+    /// the highlighted one.
+    fn target_runs(&self) -> Vec<&Run> {
+        let marked = self.marked_rows();
+        self.pane_runs()
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                if marked.is_empty() {
+                    *index == self.selected
+                } else {
+                    marked.contains(index)
+                }
+            })
+            .map(|(_, run)| run)
+            .collect()
     }
 
     /// URL of the currently highlighted row, if it points at a run.
@@ -422,79 +500,101 @@ impl App {
         self.selected_run().map(|run| run.html_url.clone())
     }
 
-    /// Asks for confirmation before cancelling what is currently highlighted:
-    /// one run in the run panes, every sampled queued run of a workflow otherwise.
+    /// Asks for confirmation before cancelling what is currently selected: runs in
+    /// the run panes, every sampled queued run of the workflows otherwise.
     pub fn request_kill(&mut self, action: Action) {
-        self.pending = match self.pane {
-            Pane::Workflows => {
-                let with_repo = self.target.is_owner();
-                self.workflow_stats().get(self.selected).map(|stat| {
-                    let name = stat.name.clone();
-                    Pending {
-                        runs: self
-                            .snapshot
-                            .iter()
-                            .flat_map(|snapshot| {
-                                snapshot
-                                    .queued
-                                    .iter()
-                                    .filter(|run| run.group_key(with_repo) == name)
-                                    .map(|run| (run.repo.clone(), run.id))
-                            })
-                            .collect(),
-                        label: name,
-                        action,
+        let (runs, label) = if self.pane == Pane::Workflows {
+            let marked = self.marked_rows();
+            let names: Vec<String> = self
+                .workflow_stats()
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    if marked.is_empty() {
+                        *index == self.selected
+                    } else {
+                        marked.contains(index)
                     }
                 })
-            }
-            Pane::Queued | Pane::Running => self.selected_run().map(|run| Pending {
-                runs: vec![(run.repo.clone(), run.id)],
-                label: format!("{} on {}", run.workflow(), run.branch()),
-                action,
-            }),
+                .map(|(_, stat)| stat.name)
+                .collect();
+            let with_repo = self.target.is_owner();
+            let runs = self
+                .snapshot
+                .iter()
+                .flat_map(|snapshot| &snapshot.queued)
+                .filter(|run| names.contains(&run.group_key(with_repo)))
+                .collect();
+            let label = match names.as_slice() {
+                [name] => name.clone(),
+                names => format!("{} workflows", names.len()),
+            };
+            (runs, label)
+        } else {
+            let runs = self.target_runs();
+            let label = label_of(&runs);
+            (runs, label)
         };
 
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|kill| kill.runs.is_empty())
-        {
-            self.pending = None;
+        if runs.is_empty() {
             self.status = Some("no queued run to cancel here".into());
+            return;
         }
+        self.pending = Some(Pending {
+            runs: keys_of(&runs),
+            label,
+            action,
+            jobs: HashMap::new(),
+            too_recent: 0,
+        });
     }
 
-    /// Asks for confirmation before deleting the highlighted run. One run at a
-    /// time, and only from the queue: there is no way back.
+    /// Asks for confirmation before deleting the selected runs. Only from the
+    /// queue, and never a whole workflow: there is no way back.
     pub fn request_delete(&mut self) {
-        let run = self.selected_run().filter(|_| self.pane == Pane::Queued);
-        let Some(run) = run else {
+        if self.pane != Pane::Queued || self.selected_run().is_none() {
             self.status = Some("select a run in the Queued pane to delete it".into());
             return;
-        };
-        if run.waiting_for(Utc::now()) >= MIN_GHOST_AGE {
-            let key = (run.repo.clone(), run.id);
-            let jobs = self.stuck.get(&key).copied().unwrap_or(0);
-            self.request_kill(Action::Delete { jobs });
-        } else {
-            self.status = Some("only runs queued for over a day can be deleted".into());
         }
+        let now = Utc::now();
+        let (old, recent): (Vec<&Run>, Vec<&Run>) = self
+            .target_runs()
+            .into_iter()
+            .partition(|run| run.waiting_for(now) >= MIN_GHOST_AGE);
+        if old.is_empty() {
+            self.status = Some("only runs queued for over a day can be deleted".into());
+            return;
+        }
+
+        let runs = keys_of(&old);
+        let jobs = runs
+            .iter()
+            .filter_map(|key| Some((key.clone(), *self.stuck.get(key)?)))
+            .collect();
+        self.pending = Some(Pending {
+            label: label_of(&old),
+            runs,
+            action: Action::Delete,
+            jobs,
+            too_recent: recent.len(),
+        });
     }
 
-    /// Hides the highlighted queued run, in the next sessions too.
+    /// Hides the selected queued runs, in the next sessions too.
     pub fn hide_selected(&mut self) {
-        let run = self.selected_run().filter(|_| self.pane == Pane::Queued);
-        let Some(run) = run.cloned() else {
+        if self.pane != Pane::Queued || self.selected_run().is_none() {
             self.status = Some("select a run in the Queued pane to hide it".into());
             return;
-        };
-        self.status = Some(match self.hidden.hide(&run) {
-            Ok(()) => format!(
+        }
+        let runs: Vec<Run> = self.target_runs().into_iter().cloned().collect();
+        self.status = Some(match (self.hidden.hide(&runs), runs.as_slice()) {
+            (Err(error), _) => format!("{error:#}"),
+            (Ok(()), [run]) => format!(
                 "{} on {} is hidden, U shows it again",
                 run.workflow(),
                 run.branch()
             ),
-            Err(error) => format!("{error:#}"),
+            (Ok(()), runs) => format!("{} runs are hidden, U shows them again", runs.len()),
         });
         if let Some(snapshot) = &mut self.snapshot {
             self.hidden_runs.extend(self.hidden.take_from(snapshot));
@@ -540,7 +640,10 @@ impl App {
             let results = kill
                 .runs
                 .iter()
-                .map(|(repo, id)| kill.action.apply(repo, *id))
+                .map(|key| {
+                    let known_jobs = kill.jobs.get(key).copied().unwrap_or(0);
+                    kill.action.apply(&key.0, key.1, known_jobs)
+                })
                 .collect();
             let _ = done.send(Outcome {
                 queue_changed_since,
@@ -574,6 +677,18 @@ impl App {
     }
 }
 
+fn keys_of(runs: &[&Run]) -> Vec<(String, u64)> {
+    runs.iter().map(|run| (run.repo.clone(), run.id)).collect()
+}
+
+/// How to call these runs in a question.
+fn label_of(runs: &[&Run]) -> String {
+    match runs {
+        [run] => format!("{} on {}", run.workflow(), run.branch()),
+        _ => "the selection".to_owned(),
+    }
+}
+
 /// Sums up what happened to each run of `kill`, `results` being in the same order.
 fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
     let total = kill.runs.len();
@@ -604,9 +719,9 @@ fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
         ));
     }
     if undeletable > 0 {
-        parts.push(
-            "GitHub refuses to delete this run: contact its support, or hide it with H".into(),
-        );
+        parts.push(format!(
+            "GitHub refuses to delete {undeletable} run(s): contact its support, or hide with H"
+        ));
     }
     if !failures.is_empty() {
         parts.push(format!(
@@ -625,7 +740,7 @@ fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
         queue_changed_since: None,
         refresh: !done.is_empty(),
         stuck,
-        deleted: if matches!(kill.action, Action::Delete { .. }) {
+        deleted: if kill.action == Action::Delete {
             done
         } else {
             Vec::new()
@@ -698,6 +813,7 @@ pub fn format_oldest(age: TimeDelta, known: bool) -> String {
 
 #[cfg(test)]
 pub mod tests {
+    use std::collections::HashMap;
     use std::time::Duration;
 
     use super::{
@@ -751,7 +867,7 @@ pub mod tests {
         let queued = vec![recent_run(1, "CICD", 30), recent_run(2, "Docs", 20)];
         let mut app = app_with(coreutils(), Ok(snapshot_of(queued, vec![])));
         app.select_pane(Pane::Queued);
-        app.select_edge(true);
+        app.select_edge(true, false);
         assert_eq!(app.selected_run().unwrap().id, 2);
 
         // An older run shows up above it.
@@ -785,7 +901,7 @@ pub mod tests {
             Target::Repo("uutils/coreutils".into()),
             Ok(snapshot_of(queued, vec![])),
         );
-        app.select_edge(true);
+        app.select_edge(true, false);
         assert_eq!(app.workflow_stats()[app.selected].name, "Docs");
 
         let queued = vec![
@@ -813,11 +929,11 @@ pub mod tests {
         ]);
         app.request_delete();
         let pending = app.pending.take().unwrap();
-        assert_eq!(pending.action, Action::Delete { jobs: 0 });
+        assert_eq!(pending.action, Action::Delete);
         assert_eq!(pending.runs, [("uutils/coreutils".to_owned(), 1)]);
         assert_eq!(pending.question(), "permanently delete GnuComment on -?");
 
-        app.move_selection(1);
+        app.move_selection(1, false);
         app.request_delete();
         assert!(app.pending.is_none());
         assert!(app.status.as_ref().unwrap().contains("over a day"));
@@ -828,16 +944,108 @@ pub mod tests {
         assert!(app.pending.is_none());
     }
 
+    fn pending_ids(app: &mut App) -> Vec<u64> {
+        let pending = app.pending.take().unwrap();
+        pending.runs.iter().map(|(_, id)| *id).collect()
+    }
+
+    /// Runs `1..=count`, all queued for days, oldest first.
+    fn old_runs(count: u64) -> Vec<Run> {
+        (1..=count)
+            .map(|id| recent_run(id, "CICD", 60 * 24 * 9 - id.cast_signed()))
+            .collect()
+    }
+
+    #[test]
+    fn shift_selects_a_range_that_can_shrink_and_flip() {
+        let mut app = queue(old_runs(5));
+        app.move_selection(2, false);
+        for (delta, expected) in [
+            (1, vec![3, 4]),
+            (9, vec![3, 4, 5]),
+            (-1, vec![3, 4]),
+            (-3, vec![1, 2, 3]),
+        ] {
+            app.move_selection(delta, true);
+            app.request_kill(Action::Cancel);
+            assert_eq!(pending_ids(&mut app), expected);
+        }
+        app.select_edge(true, true);
+        assert_eq!(app.marked_rows().len(), 3);
+
+        // Moving without shift goes back to a single run.
+        app.move_selection(-1, false);
+        app.request_kill(Action::Cancel);
+        assert_eq!(pending_ids(&mut app), [4]);
+    }
+
+    #[test]
+    fn a_refresh_never_adds_a_run_to_the_selection() {
+        let mut app = queue(old_runs(4));
+        app.move_selection(1, false);
+        app.move_selection(1, true);
+
+        // One selected run left, others arrived before and between them.
+        let mut runs = old_runs(4);
+        runs.remove(1);
+        runs.push(recent_run(10, "Docs", 60 * 24 * 20));
+        runs.push(recent_run(11, "Docs", 60 * 24 * 9 - 2));
+        refresh_with(&mut app, snapshot_of(runs, vec![]));
+        assert_eq!(app.selected_run().unwrap().id, 3);
+        app.request_delete();
+        assert_eq!(pending_ids(&mut app), [3]);
+    }
+
+    #[test]
+    fn deleting_several_runs_leaves_the_recent_ones_out() {
+        let mut runs = old_runs(2);
+        runs.push(recent_run(3, "Docs", 60));
+        let mut app = queue(runs);
+        app.stuck.insert(("uutils/coreutils".to_owned(), 2), 4);
+        app.select_edge(true, true);
+        app.request_delete();
+        let question = app.pending.as_ref().unwrap().question();
+        assert_eq!(
+            question,
+            "permanently delete 2 runs of the selection and the logs of 4 job(s)? \
+             (1 queued for less than a day left out)"
+        );
+        assert_eq!(pending_ids(&mut app), [1, 2]);
+
+        // What was deleted leaves the selection, the rest stays selected.
+        app.forget(&[("uutils/coreutils".to_owned(), 1)]);
+        assert_eq!(app.marked_rows().len(), 2);
+        app.hide_selected();
+        assert_eq!(app.hidden_runs.len(), 2);
+        assert_eq!(app.marked_rows().len(), 0);
+    }
+
+    #[test]
+    fn several_workflows_are_cancelled_at_once() {
+        let mut app = queue(vec![
+            recent_run(1, "CICD", 3),
+            recent_run(2, "CICD", 2),
+            recent_run(3, "Docs", 1),
+            recent_run(4, "Fuzzing", 1),
+        ]);
+        app.select_pane(Pane::Workflows);
+        app.move_selection(1, true);
+        app.request_kill(Action::Cancel);
+        let question = app.pending.as_ref().unwrap().question();
+        assert_eq!(question, "cancel 3 runs of 2 workflows?");
+        assert_eq!(pending_ids(&mut app), [1, 2, 3]);
+    }
+
     #[test]
     fn deleting_a_run_with_jobs_mentions_their_logs() {
         let mut app = queue(vec![recent_run(1, "Code Quality", 60 * 24 * 55)]);
         app.stuck.insert(("uutils/coreutils".to_owned(), 1), 10);
         app.request_delete();
         let pending = app.pending.take().unwrap();
-        assert_eq!(pending.action, Action::Delete { jobs: 10 });
+        assert_eq!(pending.action, Action::Delete);
         assert_eq!(
             pending.question(),
-            "permanently delete Code Quality on - and the logs of its 10 job(s)?"
+            "permanently delete Code Quality on - and the logs of 10 job(s)?"
         );
     }
 
@@ -876,6 +1084,8 @@ pub mod tests {
             runs: vec![("a/b".into(), 1), ("a/b".into(), 2)],
             label: "CICD".into(),
             action,
+            jobs: HashMap::new(),
+            too_recent: 0,
         };
         let stuck = |jobs| Err(Failure::Stuck { jobs });
 
@@ -896,15 +1106,12 @@ pub mod tests {
         assert!(result.refresh && result.deleted.is_empty());
 
         let result = outcome(
-            kill(Action::Delete { jobs: 0 }),
+            kill(Action::Delete),
             vec![Ok(()), Err(Failure::Other("it has 3 job(s)".into()))],
         );
         assert_eq!(result.deleted, [("a/b".to_owned(), 1)]);
-        let refused = outcome(
-            kill(Action::Delete { jobs: 0 }),
-            vec![Err(Failure::Undeletable)],
-        );
-        assert!(refused.message.contains("hide it with H"));
+        let refused = outcome(kill(Action::Delete), vec![Err(Failure::Undeletable)]);
+        assert!(refused.message.contains("hide with H"));
         assert!(!refused.refresh);
         assert!(
             result
@@ -993,6 +1200,8 @@ pub mod tests {
             runs: vec![("uutils/coreutils".into(), 42)],
             label: "Fuzzing on topic-branch".into(),
             action: Action::Cancel,
+            jobs: HashMap::new(),
+            too_recent: 0,
         };
         assert_eq!(one.question(), "cancel Fuzzing on topic-branch?");
 
@@ -1004,6 +1213,8 @@ pub mod tests {
             ],
             label: "Benchmarks".into(),
             action: Action::ForceCancel,
+            jobs: HashMap::new(),
+            too_recent: 0,
         };
         assert_eq!(many.question(), "force-cancel 3 runs of Benchmarks?");
     }

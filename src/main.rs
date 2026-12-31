@@ -3,6 +3,7 @@
 mod app;
 mod github;
 mod hidden;
+mod trend;
 mod ui;
 
 use std::time::Duration;

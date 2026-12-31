@@ -177,6 +177,16 @@ pub struct Snapshot {
     pub failures: Vec<String>,
 }
 
+impl Snapshot {
+    /// The names of the repositories in `failures`.
+    pub fn unreadable_repos(&self) -> Vec<String> {
+        self.failures
+            .iter()
+            .map(|failure| failure.split(':').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+}
+
 fn gh_api(path: &str) -> Result<Vec<u8>> {
     gh_api_method("GET", path)
 }

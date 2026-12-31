@@ -5,13 +5,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Local, TimeDelta, Utc};
 
 use crate::github::{
     Run, Snapshot, Target, cancel_run, count_jobs, delete_stuck_run, is_stuck_error,
     is_undeletable_error, snapshot,
 };
 use crate::hidden::Hidden;
+use crate::trend::{Samples, Trend};
 
 /// Number of samples kept for the queue-size sparkline.
 const HISTORY_LEN: usize = 120;
@@ -120,6 +121,10 @@ enum Failure {
 /// How a confirmed action ended.
 struct Outcome {
     message: String,
+    /// Number of runs successfully cancelled or deleted.
+    done: usize,
+    /// When it started, if it was about queued runs.
+    queue_changed_since: Option<DateTime<Local>>,
     /// Runs that no longer exist, to drop without waiting for a refresh.
     deleted: Vec<(String, u64)>,
     /// Runs that even a force-cancel cannot stop, with their number of jobs.
@@ -162,6 +167,7 @@ pub struct App {
     pub pane: Pane,
     pub selected: usize,
     pub history: VecDeque<u64>,
+    samples: Samples,
     pub status: Option<String>,
     pub pending: Option<Pending>,
     last_refresh: Instant,
@@ -214,6 +220,7 @@ impl App {
             pane: Pane::Workflows,
             selected: 0,
             history: VecDeque::with_capacity(HISTORY_LEN),
+            samples: Samples::default(),
             status: None,
             pending: None,
             last_refresh: Instant::now(),
@@ -246,6 +253,12 @@ impl App {
             self.loading = false;
             match result {
                 Ok(mut snapshot) => {
+                    // Hidden runs count here: hiding one does not drain the queue.
+                    self.samples.push(
+                        snapshot.fetched_at,
+                        snapshot.queued_total,
+                        snapshot.unreadable_repos(),
+                    );
                     let hidden_runs = self.hidden.take_from(&mut snapshot);
                     if self.history.len() == HISTORY_LEN {
                         self.history.pop_front();
@@ -264,6 +277,11 @@ impl App {
         while let Ok(outcome) = self.kills.try_recv() {
             self.status = Some(outcome.message);
             self.forget(&outcome.deleted);
+            if let Some(since) = outcome.queue_changed_since
+                && outcome.done > 0
+            {
+                self.samples.removed(outcome.done, since);
+            }
             self.stuck.extend(outcome.stuck);
             if outcome.refresh {
                 self.refresh();
@@ -309,6 +327,11 @@ impl App {
             .collect();
         runs.sort_by_key(|run| run.since());
         runs
+    }
+
+    /// Where the queue is going, once it was watched for long enough.
+    pub fn trend(&self) -> Option<Trend> {
+        self.samples.trend(self.snapshot.as_ref()?.queued_total)
     }
 
     pub fn oldest_queued(&self) -> Option<TimeDelta> {
@@ -512,13 +535,17 @@ impl App {
             kill.runs.len()
         ));
 
+        let queue_changed_since = (self.pane != Pane::Running).then(Local::now);
         thread::spawn(move || {
             let results = kill
                 .runs
                 .iter()
                 .map(|(repo, id)| kill.action.apply(repo, *id))
                 .collect();
-            let _ = done.send(outcome(kill, results));
+            let _ = done.send(Outcome {
+                queue_changed_since,
+                ..outcome(kill, results)
+            });
         });
     }
 
@@ -594,6 +621,8 @@ fn outcome(kill: Pending, results: Vec<Result<(), Failure>>) -> Outcome {
 
     Outcome {
         message: parts.join("; "),
+        done: done.len(),
+        queue_changed_since: None,
         refresh: !done.is_empty(),
         stuck,
         deleted: if matches!(kill.action, Action::Delete { .. }) {
@@ -709,7 +738,7 @@ pub mod tests {
         }
     }
 
-    fn refresh_with(app: &mut App, snapshot: Snapshot) {
+    pub fn refresh_with(app: &mut App, snapshot: Snapshot) {
         let (answers, results) = std::sync::mpsc::channel();
         app.results = results;
         answers.send(Ok(snapshot)).unwrap();

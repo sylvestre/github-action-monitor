@@ -191,7 +191,10 @@ fn draw_history(frame: &mut Frame, app: &App, area: Rect) {
     let data: Vec<u64> = app.history.iter().copied().collect();
     let last = data.last().copied().unwrap_or(0);
     let peak = data.iter().copied().max().unwrap_or(0);
-    let title = format!(" queued over time (now {last}, peak {peak}) ");
+    let trend = app
+        .trend()
+        .map_or_else(String::new, |trend| format!(" - {trend}"));
+    let title = format!(" queued over time (now {last}, peak {peak}){trend} ");
 
     frame.render_widget(
         Sparkline::default()
@@ -370,7 +373,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::draw;
-    use crate::app::tests::{app_with, recent_run, snapshot_of};
+    use crate::app::tests::{app_with, recent_run, refresh_with, snapshot_of};
     use crate::app::{Action, App, Pane};
     use crate::github::{Runner, Target};
 
@@ -459,6 +462,23 @@ mod tests {
                 "self-hosted 1/2 busy (3 registered)",
                 "2 workflows",
             ],
+        );
+    }
+
+    #[test]
+    fn the_trend_is_shown_even_on_a_narrow_terminal() {
+        let queue = |count: u64, minutes_ago| {
+            let runs = (0..count).map(|id| recent_run(id, "CICD", 5)).collect();
+            let mut snapshot = snapshot_of(runs, vec![]);
+            snapshot.fetched_at -= chrono::TimeDelta::minutes(minutes_ago);
+            snapshot
+        };
+        let mut app = app_with(repo(), Ok(queue(120, 30)));
+        assert!(!render(&app, 80, 24).contains(") - "));
+        refresh_with(&mut app, queue(100, 0));
+        assert_shows(
+            &render(&app, 80, 24),
+            &["(now 100, peak 120) - draining by 40/h, ~3h left"],
         );
     }
 

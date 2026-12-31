@@ -95,6 +95,10 @@ sampled to keep the refresh cheap: past 400 queued runs for a single repository,
 200 per repository in organisation mode, only the newest and the oldest ones are
 fetched. The title of the queued pane says so when the list is truncated.
 
+After 15 minutes, the title of the graph tells whether the queue is growing, steady or
+draining, and how long it would take to empty at the pace of the last half hour. Runs
+cancelled or deleted from the dashboard do not count as progress.
+
 Waiting times are counted from the latest attempt, so re-running an old run does not
 make it look stuck. With several thousand queued runs the oldest one may be out of
 reach; the header then shows `oldest wait over ...`.

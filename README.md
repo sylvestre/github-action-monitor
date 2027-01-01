@@ -47,6 +47,7 @@ cargo run --release -- --once                        # plain text summary, no TU
 | arrows, `PgUp` / `PgDn`, `Home` / `End` | move the selection |
 | the same keys with `Shift` | select several rows, for `k`, `K`, `D` and `H` to act on all of them |
 | `Enter` | open the selected run in a browser |
+| `?` | show the details of the selected run: its pull request (`p` opens it), its jobs and which runners they wait for |
 | `k` | cancel the selected run (the whole workflow queue in the Workflows pane) |
 | `K` | force-cancel, for runs GitHub refuses to cancel |
 | `D` | permanently delete the selected queued run, for the ones stuck in `queued` that even `K` cannot cancel |

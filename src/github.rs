@@ -51,6 +51,16 @@ impl fmt::Display for Target {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Account {
+    pub login: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HeadRepository {
+    pub full_name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Run {
     pub id: u64,
     pub name: Option<String>,
@@ -62,6 +72,12 @@ pub struct Run {
     /// Start of the latest attempt: later than `created_at` for a re-run.
     #[serde(rename = "run_started_at")]
     pub started_at: Option<DateTime<Utc>>,
+    #[serde(rename = "run_attempt")]
+    pub attempt: Option<u64>,
+    pub head_sha: Option<String>,
+    /// Where the branch is: a fork for most pull requests, gone if it was deleted.
+    pub head_repository: Option<HeadRepository>,
+    pub actor: Option<Account>,
     /// The repository the run belongs to; filled in from the query, not the payload.
     #[serde(skip)]
     pub repo: String,
@@ -187,7 +203,7 @@ impl Snapshot {
     }
 }
 
-fn gh_api(path: &str) -> Result<Vec<u8>> {
+pub fn gh_api(path: &str) -> Result<Vec<u8>> {
     gh_api_method("GET", path)
 }
 
@@ -499,14 +515,9 @@ mod tests {
         let created_at = DateTime::from_timestamp(i64::try_from(id).unwrap(), 0).unwrap();
         Run {
             id,
-            name: None,
-            display_title: None,
-            head_branch: None,
-            event: None,
-            html_url: String::new(),
             created_at,
-            started_at: None,
             repo: "uutils/coreutils".to_owned(),
+            ..Run::default()
         }
     }
 

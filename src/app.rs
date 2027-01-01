@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeDelta, Utc};
 
+use crate::details::{self, Details};
 use crate::github::{
     Run, Snapshot, Target, cancel_run, count_jobs, delete_stuck_run, is_stuck_error,
     is_undeletable_error, snapshot,
@@ -165,6 +166,13 @@ impl Pending {
     }
 }
 
+/// The window about a single run.
+pub struct Inspected {
+    pub run: Run,
+    /// `None` until GitHub answered.
+    pub details: Option<Details>,
+}
+
 type SnapshotSender = Sender<Result<Snapshot, String>>;
 
 pub struct App {
@@ -185,6 +193,7 @@ pub struct App {
     samples: Samples,
     pub status: Option<String>,
     pub pending: Option<Pending>,
+    pub inspected: Option<Inspected>,
     last_refresh: Instant,
     results: Receiver<Result<Snapshot, String>>,
     requests: Sender<Target>,
@@ -195,6 +204,8 @@ pub struct App {
     stuck: HashMap<(String, u64), u64>,
     kills: Receiver<Outcome>,
     kills_done: Sender<Outcome>,
+    details: Receiver<(u64, Details)>,
+    details_done: Sender<(u64, Details)>,
 }
 
 impl App {
@@ -224,6 +235,7 @@ impl App {
         let (requests, jobs) = channel::<Target>();
         let (answers, results) = channel::<Result<Snapshot, String>>();
         let (kills_done, kills) = channel::<Outcome>();
+        let (details_done, details) = channel();
 
         let app = Self {
             target,
@@ -240,6 +252,7 @@ impl App {
             samples: Samples::default(),
             status: None,
             pending: None,
+            inspected: None,
             last_refresh: Instant::now(),
             results,
             requests,
@@ -248,6 +261,8 @@ impl App {
             stuck: HashMap::new(),
             kills,
             kills_done,
+            details,
+            details_done,
         };
         (app, jobs, answers)
     }
@@ -302,6 +317,15 @@ impl App {
             self.stuck.extend(outcome.stuck);
             if outcome.refresh {
                 self.refresh();
+            }
+        }
+
+        while let Ok((id, details)) = self.details.try_recv() {
+            // The window may have been closed, or be about another run by now.
+            if let Some(inspected) = &mut self.inspected
+                && inspected.run.id == id
+            {
+                inspected.details = Some(details);
             }
         }
 
@@ -495,9 +519,13 @@ impl App {
             .collect()
     }
 
-    /// URL of the currently highlighted row, if it points at a run.
+    /// URL of the run in the window, or else of the highlighted row if it points at a run.
     pub fn selected_url(&self) -> Option<String> {
-        self.selected_run().map(|run| run.html_url.clone())
+        self.inspected
+            .as_ref()
+            .map(|inspected| &inspected.run)
+            .or_else(|| self.selected_run())
+            .map(|run| run.html_url.clone())
     }
 
     /// Asks for confirmation before cancelling what is currently selected: runs in
@@ -670,7 +698,47 @@ impl App {
             self.status = Some("nothing to open in this pane".into());
             return;
         };
-        self.status = match open::that_detached(&url) {
+        self.open_url(&url);
+    }
+
+    /// Opens the window about the highlighted run.
+    pub fn inspect_selected(&mut self) {
+        let Some(run) = self.selected_run().cloned() else {
+            self.status = Some("select a run in the Queued or Running pane first".into());
+            return;
+        };
+        self.inspected = Some(Inspected {
+            run: run.clone(),
+            details: None,
+        });
+        let done = self.details_done.clone();
+        thread::spawn(move || {
+            let _ = done.send((run.id, details::fetch(&run)));
+        });
+    }
+
+    /// Opens the pull request of the run in the window.
+    pub fn open_pull_request(&mut self) {
+        let details = self.inspected.as_ref().map(|run| run.details.as_ref());
+        let url = match details {
+            Some(Some(Details {
+                pull_request: Ok(Some(pull_request)),
+                ..
+            })) => pull_request.html_url.clone(),
+            Some(None) => {
+                self.status = Some("still looking for the pull request".into());
+                return;
+            }
+            _ => {
+                self.status = Some("no known pull request for this run".into());
+                return;
+            }
+        };
+        self.open_url(&url);
+    }
+
+    fn open_url(&mut self, url: &str) {
+        self.status = match open::that_detached(url) {
             Ok(()) => Some(format!("opened {url}")),
             Err(error) => Some(format!("could not open browser: {error}")),
         };
@@ -817,8 +885,10 @@ pub mod tests {
     use std::time::Duration;
 
     use super::{
-        Action, App, Failure, Pane, Pending, format_age, format_oldest, outcome, workflow_stats,
+        Action, App, Failure, Inspected, Pane, Pending, format_age, format_oldest, outcome,
+        workflow_stats,
     };
+    use crate::details::tests::sample as details_sample;
     use crate::github::{Run, Snapshot, Target};
     use chrono::{DateTime, Local, TimeDelta, Utc};
 
@@ -954,6 +1024,24 @@ pub mod tests {
         (1..=count)
             .map(|id| recent_run(id, "CICD", 60 * 24 * 9 - id.cast_signed()))
             .collect()
+    }
+
+    #[test]
+    fn details_of_another_run_are_ignored() {
+        let mut app = queue(vec![]);
+        app.inspect_selected();
+        assert!(app.inspected.is_none());
+
+        app.inspected = Some(Inspected {
+            run: recent_run(2, "CICD", 5),
+            details: None,
+        });
+        app.details_done.send((1, details_sample())).unwrap();
+        app.tick();
+        assert!(app.inspected.as_ref().unwrap().details.is_none());
+        app.details_done.send((2, details_sample())).unwrap();
+        app.tick();
+        assert!(app.inspected.as_ref().unwrap().details.is_some());
     }
 
     #[test]
@@ -1132,13 +1220,9 @@ pub mod tests {
         Run {
             id: 1,
             name: Some(workflow.to_owned()),
-            display_title: None,
-            head_branch: None,
-            event: None,
-            html_url: String::new(),
             created_at,
-            started_at: None,
             repo: "uutils/coreutils".to_owned(),
+            ..Run::default()
         }
     }
 

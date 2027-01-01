@@ -1,6 +1,7 @@
 //! A terminal dashboard for the GitHub Actions queue of a repository.
 
 mod app;
+mod details;
 mod github;
 mod hidden;
 mod trend;
@@ -126,6 +127,17 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         return true;
     }
 
+    if app.inspected.is_some() {
+        match key.code {
+            KeyCode::Enter => app.open_selected(),
+            KeyCode::Char('p') => app.open_pull_request(),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
+            KeyCode::Char('?' | 'q') | KeyCode::Esc => app.inspected = None,
+            _ => {}
+        }
+        return true;
+    }
+
     // With shift, moving selects all the rows on the way.
     let extend = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
@@ -152,6 +164,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Home => app.select_edge(false, extend),
         KeyCode::End => app.select_edge(true, extend),
         KeyCode::Enter => app.open_selected(),
+        KeyCode::Char('?') => app.inspect_selected(),
         KeyCode::Char('k') | KeyCode::Delete => app.request_kill(Action::Cancel),
         KeyCode::Char('K') => app.request_kill(Action::ForceCancel),
         KeyCode::Char('D') => app.request_delete(),

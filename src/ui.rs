@@ -1,15 +1,17 @@
 //! Rendering of the dashboard.
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
+    Block, Borders, Cell, Clear, Padding, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 
-use crate::app::{Action, App, Pane, format_age, format_oldest};
+use crate::app::{Action, App, Inspected, Pane, format_age, format_oldest};
+use crate::details::Job;
+use crate::github::Run;
 
 /// Longest message shown in the header, in lines.
 const MAX_MESSAGE_LINES: usize = 3;
@@ -36,6 +38,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if app.pending.is_some() {
         draw_confirmation(frame, app, frame.area());
+    }
+    if let Some(inspected) = &app.inspected {
+        draw_details(frame, inspected, frame.area());
     }
 }
 
@@ -80,6 +85,130 @@ fn draw_confirmation(frame: &mut Frame, app: &App, area: Rect) {
             ),
         area,
     );
+}
+
+/// Unfinished jobs listed in the window about a run.
+const MAX_LISTED_JOBS: usize = 6;
+
+/// The window about a single run.
+fn draw_details(frame: &mut Frame, inspected: &Inspected, area: Rect) {
+    let [area] = Layout::horizontal([Constraint::Max(100)])
+        .flex(Flex::Center)
+        .areas(area);
+    let lines = details_lines(inspected, area.width.saturating_sub(4));
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let [area] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(area);
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .border_style(Style::default().fg(Color::Cyan))
+                .padding(Padding::horizontal(1))
+                .title(format!(" run {} ", inspected.run.id))
+                .title_bottom(" p open the PR   enter open the run   esc close "),
+        ),
+        area,
+    );
+}
+
+fn details_lines(inspected: &Inspected, width: u16) -> Vec<Line<'static>> {
+    let run = &inspected.run;
+    let mut lines = Vec::new();
+    // Long values continue on the next lines, below the first one.
+    let mut field = |label: &str, value: &str, color: Color| {
+        let width = usize::from(width.saturating_sub(12)).max(1);
+        let text: Vec<char> = value.chars().collect();
+        for (index, part) in text.chunks(width).enumerate() {
+            let label = if index == 0 { label } else { "" };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{label:<12}"), Style::default().fg(Color::Cyan)),
+                Span::styled(part.iter().collect::<String>(), color),
+            ]));
+        }
+    };
+
+    field("repository", &run.repo, Color::Reset);
+    field("workflow", run.workflow(), Color::Reset);
+    field("title", run.title(), Color::Reset);
+
+    let details = inspected.details.as_ref();
+    match details.map(|details| &details.pull_request) {
+        None => field("PR", "searching...", Color::DarkGray),
+        Some(Ok(Some(pr))) => {
+            let title = format!("#{} {} ({})", pr.number, pr.title, pr.state());
+            field("PR", &title, Color::Green);
+            field("", &pr.html_url, Color::Green);
+        }
+        Some(Ok(None)) => field("PR", no_pull_request(run), Color::DarkGray),
+        Some(Err(error)) => field("PR", error, Color::Red),
+    }
+
+    let owner = run
+        .head_repository
+        .as_ref()
+        .and_then(|repository| repository.full_name.split('/').next())
+        .map_or_else(String::new, |owner| format!("{owner}:"));
+    let commit = run.head_sha.as_deref().map_or_else(String::new, |sha| {
+        format!(" at {}", sha.get(..10).unwrap_or(sha))
+    });
+    let branch = format!("{owner}{}{commit}", run.branch());
+    field("branch", &branch, Color::Magenta);
+    let actor = run
+        .actor
+        .as_ref()
+        .map_or_else(String::new, |actor| format!(", by {}", actor.login));
+    field("event", &format!("{}{actor}", run.event()), Color::Reset);
+
+    let since = run.since().with_timezone(&Local);
+    let attempt = match run.attempt {
+        Some(attempt @ 2..) => format!(", attempt {attempt}"),
+        _ => String::new(),
+    };
+    let age = format!(
+        "{} ago, {}{attempt}",
+        format_age(run.waiting_for(Utc::now())),
+        since.format("%Y-%m-%d %H:%M")
+    );
+    field("triggered", &age, Color::Yellow);
+    field("run", &run.html_url, Color::Reset);
+
+    match details.map(|details| &details.jobs) {
+        None => field("jobs", "fetching...", Color::DarkGray),
+        Some(Err(error)) => field("jobs", error, Color::Red),
+        Some(Ok(jobs)) if jobs.total_count == 0 => {
+            field("jobs", "none", Color::Yellow);
+        }
+        Some(Ok(jobs)) => {
+            field("jobs", &jobs.summary(), Color::Reset);
+            let unfinished: Vec<&Job> = jobs.jobs.iter().filter(|job| !job.finished()).collect();
+            for job in unfinished.iter().take(MAX_LISTED_JOBS) {
+                let runner = if job.labels.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", job.labels.join(", "))
+                };
+                let text = format!("{}: {}{runner}", job.state(), job.name);
+                field("", &text, Color::DarkGray);
+            }
+            if unfinished.len() > MAX_LISTED_JOBS {
+                let more = format!("... and {} more", unfinished.len() - MAX_LISTED_JOBS);
+                field("", &more, Color::DarkGray);
+            }
+        }
+    }
+    lines
+}
+
+/// Why no pull request is shown for a run.
+fn no_pull_request(run: &Run) -> &'static str {
+    match run.event() {
+        "workflow_run" => "unknown: started by another workflow, GitHub does not say for which PR",
+        event if event.starts_with("pull_request") => "not found, its branch may be gone",
+        _ => "none",
+    }
 }
 
 /// Cuts a message into lines of `width` characters. The header grows by as many
@@ -384,7 +513,7 @@ fn bordered(title: &str) -> Block<'static> {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hint = app.status.clone().unwrap_or_else(|| {
         format!(
-            "q quit  r refresh  p {}  tab/1-3 pane  arrows move (+shift: select)  enter open  k kill  K force-kill  D delete stuck  H hide  next refresh in {}s",
+            "q quit  r refresh  p {}  tab/1-3 pane  arrows move (+shift: select)  enter open  ? details  k kill  K force-kill  D delete stuck  H hide  next refresh in {}s",
             if app.paused { "resume" } else { "pause" },
             app.next_refresh_in().as_secs()
         )
@@ -403,7 +532,8 @@ mod tests {
 
     use super::draw;
     use crate::app::tests::{app_with, recent_run, refresh_with, snapshot_of};
-    use crate::app::{Action, App, Pane};
+    use crate::app::{Action, App, Inspected, Pane};
+    use crate::details::tests::sample as details_sample;
     use crate::github::{Runner, Target};
 
     fn repo() -> Target {
@@ -539,6 +669,46 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let blue = (0..24).filter(|y| buffer[(3, *y)].bg == ratatui::style::Color::Blue);
         assert_eq!(blue.count(), 3);
+    }
+
+    #[test]
+    fn the_window_about_a_run_links_to_its_pull_request() {
+        let mut run = recent_run(7, "CICD", 5);
+        run.event = Some("pull_request".into());
+        run.html_url = "https://github.com/uutils/coreutils/actions/runs/7".into();
+        let mut app = app_with(repo(), Ok(snapshot_of(vec![], vec![])));
+        app.inspected = Some(Inspected { run, details: None });
+        assert_shows(&render(&app, 100, 30), &["run 7", "searching..."]);
+
+        app.inspected.as_mut().unwrap().details = Some(details_sample());
+        for (width, height) in [(100, 30), (80, 24)] {
+            assert_shows(
+                &render(&app, width, height),
+                &[
+                    "#12210 dd: fix stdin (open, by someone)",
+                    "https://github.com/uutils/coreutils/pull/12210 ",
+                    "https://github.com/uutils/coreutils/actions/runs/7 ",
+                    "3: 2 queued, 1 success",
+                    "queued: Tests [ubuntu-latest]",
+                    "p open the PR",
+                ],
+            );
+        }
+        render(&app, 5, 5);
+    }
+
+    #[test]
+    fn a_missing_pull_request_is_explained() {
+        let mut run = recent_run(7, "SizeComment", 5);
+        run.event = Some("workflow_run".into());
+        let mut details = details_sample();
+        details.pull_request = Ok(None);
+        let mut app = app_with(repo(), Ok(snapshot_of(vec![], vec![])));
+        app.inspected = Some(Inspected {
+            run,
+            details: Some(details),
+        });
+        assert_shows(&render(&app, 100, 30), &["started by another workflow"]);
     }
 
     #[test]
